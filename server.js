@@ -1,0 +1,516 @@
+#!/usr/bin/env node
+"use strict";
+/*
+ * NairaNet live backend — zero dependencies (Node 18+; uses built-in fetch).
+ * Monnify: virtual accounts, payouts, webhook crediting.
+ * VTpass: airtime, data, cable TV, electricity.
+ *
+ * Run: node server.js   (put your keys in .env next to this file)
+ */
+
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+/* ---------- .env loader (no dependency) ---------- */
+(function loadEnv() {
+  const f = path.join(__dirname, ".env");
+  if (!fs.existsSync(f)) return;
+  for (const line of fs.readFileSync(f, "utf8").split(/\r?\n/)) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    let v = m[2].trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (!(m[1] in process.env)) process.env[m[1]] = v;
+  }
+})();
+
+const PORT = Number(process.env.PORT || 8080);
+const DB_FILE = path.join(__dirname, "data.json");
+const MONNIFY_BASE = process.env.MONNIFY_ENV === "live" ? "https://api.monnify.com" : "https://sandbox.monnify.com";
+const VTPASS_BASE = process.env.VTPASS_ENV === "live" ? "https://vtpass.com/api" : "https://sandbox.vtpass.com/api";
+
+/* ---------- tiny JSON wallet store ---------- */
+function loadDB() {
+  try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
+  catch { return { users: {}, seenRefs: [] }; }
+}
+function saveDB(db) {
+  const tmp = DB_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+  fs.renameSync(tmp, DB_FILE);
+}
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 64).toString("hex");
+}
+function createUser(db, email, name, password) {
+  email = String(email || "").trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("valid email required");
+  if (String(password || "").length < 6) throw new Error("password must be at least 6 characters");
+  if (db.users[email]) throw new Error("an account with this email already exists");
+  const salt = crypto.randomBytes(16).toString("hex");
+  db.users[email] = {
+    email,
+    name: name || email.split("@")[0],
+    ref: "nn_" + crypto.randomBytes(6).toString("hex"),
+    balance: 0,
+    accounts: [],
+    transactions: [],
+    salt,
+    passwordHash: hashPassword(password, salt),
+    createdAt: new Date().toISOString()
+  };
+  return db.users[email];
+}
+function checkPassword(user, password) {
+  if (!user || !user.salt || !user.passwordHash) return false;
+  const expected = Buffer.from(user.passwordHash, "hex");
+  const given = Buffer.from(hashPassword(password, user.salt), "hex");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+function issueToken(db, user) {
+  if (!db.sessions) db.sessions = {};
+  const token = crypto.randomBytes(24).toString("hex");
+  db.sessions[token] = user.email;
+  return token;
+}
+function authUser(db, req) {
+  const h = String(req.headers["authorization"] || "");
+  const token = h.startsWith("Bearer ") ? h.slice(7).trim() : "";
+  const email = token && db.sessions && db.sessions[token];
+  const u = email && db.users[email];
+  if (!u) throw new Error("not signed in");
+  return u;
+}
+function getUser(db, email, name) {
+  email = String(email || "").trim().toLowerCase();
+  if (!email || !email.includes("@")) throw new Error("valid email required");
+  if (!db.users[email]) {
+    db.users[email] = {
+      email,
+      name: name || email.split("@")[0],
+      ref: "nn_" + crypto.randomBytes(6).toString("hex"),
+      balance: 0,
+      accounts: [],
+      transactions: []
+    };
+  }
+  if (name) db.users[email].name = name;
+  return db.users[email];
+}
+
+/* ---------- Monnify ---------- */
+let tokenCache = { token: null, exp: 0 };
+
+async function monnifyToken(force) {
+  if (!force && tokenCache.token && Date.now() < tokenCache.exp) return tokenCache.token;
+  const key = process.env.MONNIFY_API_KEY, sec = process.env.MONNIFY_SECRET_KEY;
+  if (!key || !sec) throw new Error("MONNIFY_API_KEY / MONNIFY_SECRET_KEY missing in .env");
+  const basic = Buffer.from(key + ":" + sec).toString("base64");
+  const r = await fetch(MONNIFY_BASE + "/api/v1/auth/login", {
+    method: "POST",
+    headers: { Authorization: "Basic " + basic }
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!j.requestSuccessful || !j.responseBody) {
+    throw new Error("Monnify auth failed: " + (j.responseMessage || r.status));
+  }
+  tokenCache = { token: j.responseBody.accessToken, exp: Date.now() + 50 * 60 * 1000 };
+  return tokenCache.token;
+}
+
+async function monnify(method, pathname, body) {
+  let token = await monnifyToken();
+  const call = (t) => fetch(MONNIFY_BASE + pathname, {
+    method,
+    headers: { Authorization: "Bearer " + t, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  }).then(r => r.json());
+  let j = await call(token);
+  if (j && j.responseCode === "99") { // token expired
+    token = await monnifyToken(true);
+    j = await call(token);
+  }
+  return j;
+}
+
+async function createReservedAccount(user, extra) {
+  const body = {
+    accountReference: user.ref,
+    accountName: "NairaNet - " + user.name,
+    currencyCode: "NGN",
+    contractCode: process.env.MONNIFY_CONTRACT_CODE,
+    customerEmail: user.email,
+    customerName: user.name,
+    getAllAvailableBanks: true
+  };
+  if (extra && extra.bvn) body.bvn = extra.bvn;
+  if (extra && extra.nin) body.nin = extra.nin;
+  const j = await monnify("POST", "/api/v2/bank-transfer/reserved-accounts", body);
+  if (!j.requestSuccessful) throw new Error("Monnify reserved account: " + (j.responseMessage || JSON.stringify(j)));
+  // j.responseBody.accounts = [{ bankName, bankCode, accountNumber }]
+  return j.responseBody;
+}
+
+async function withdraw(user, { bankCode, accountNumber, accountName, amount }) {
+  const reference = "nn_wd_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex");
+  const body = {
+    amount: Number(amount),
+    reference,
+    narration: "NairaNet withdrawal",
+    destinationBankCode: String(bankCode),
+    destinationAccountNumber: String(accountNumber),
+    destinationAccountName: String(accountName || "NairaNet user"),
+    currency: "NGN",
+    sourceAccountNumber: process.env.MONNIFY_SOURCE_ACCOUNT,
+    async: true
+  };
+  return monnify("POST", "/api/v2/disbursements/single", body);
+}
+
+/* ---------- VTpass ---------- */
+const VTPASS_SERVICE = {
+  airtime: { MTN: "mtn", Airtel: "airtel", Glo: "glo", "9mobile": "etisalat" },
+  data: { MTN: "mtn-data", Airtel: "airtel-data", Glo: "glo-data", "9mobile": "etisalat-data" },
+  cable: { DStv: "dstv", GOtv: "gotv", StarTimes: "startimes" },
+  electricity: { IKEDC: "ikeja-electric", EKEDC: "eko-electric", AEDC: "abuja-electric", PHED: "portharcourt-electric", KEDCO: "kano-electric" }
+};
+
+async function vtpassPay({ serviceID, billersCode, variationCode, amount, phone, subscriptionType }) {
+  const body = {
+    request_id: "nn_" + Date.now() + "_" + crypto.randomBytes(3).toString("hex"),
+    serviceID,
+    billersCode,
+    variation_code: variationCode || undefined,
+    amount,
+    phone
+  };
+  if (subscriptionType) body.subscription_type = subscriptionType;
+  const r = await fetch(VTPASS_BASE + "/pay", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "api-key": process.env.VTPASS_API_KEY || "",
+      "secret-key": process.env.VTPASS_SECRET_KEY || ""
+    },
+    body: JSON.stringify(body)
+  });
+  const j = await r.json().catch(() => ({}));
+  return j; // j.code === "000" means success on VTpass
+}
+
+/* ---------- helpers ---------- */
+function send(res, status, obj) {
+  const s = JSON.stringify(obj);
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(s);
+}
+function readBody(req, limit = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", c => {
+      size += c.length;
+      if (size > limit) { reject(new Error("body too large")); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+function userEmail(req) {
+  const e = req.headers["x-user-email"];
+  if (!e) throw new Error("missing x-user-email header (placeholder auth — replace with real login before going live)");
+  return String(e);
+}
+function naira(n) {
+  const v = Math.round(Number(n) * 100) / 100;
+  if (!isFinite(v) || v <= 0) throw new Error("invalid amount");
+  return v;
+}
+function credit(user, amount, label, ref) {
+  user.balance = Math.round((user.balance + Number(amount)) * 100) / 100;
+  user.transactions.unshift({ at: new Date().toISOString(), label, amount: Number(amount), ref });
+  if (user.transactions.length > 200) user.transactions.length = 200;
+}
+function debit(user, amount, label, ref) {
+  if (user.balance + 1e-9 < amount) throw new Error("insufficient balance");
+  user.balance = Math.round((user.balance - amount) * 100) / 100;
+  user.transactions.unshift({ at: new Date().toISOString(), label, amount: -amount, ref });
+  if (user.transactions.length > 200) user.transactions.length = 200;
+}
+
+/* ---------- HTTP server ---------- */
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, "http://x");
+    const p = url.pathname;
+
+    /* --- static: serve index.html and files from the app folder --- */
+    if (req.method === "GET" && !p.startsWith("/api/")) {
+      const appDir = path.join(__dirname, "..");
+      const rel = p === "/" ? "/index.html" : p === "/admin" ? "/admin.html" : p;
+      let file = path.normalize(path.join(appDir, rel));
+      if (!file.startsWith(appDir) || !fs.existsSync(file)) {
+        // fall back to files sitting next to server.js (admin.html, or index.html if copied in)
+        const local = path.normalize(path.join(__dirname, rel));
+        if (local.startsWith(__dirname) && fs.existsSync(local)) file = local;
+      }
+      if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+        res.writeHead(404); res.end("Not found"); return;
+      }
+      const ext = path.extname(file);
+      const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
+      res.writeHead(200, { "Content-Type": types[ext] || "application/octet-stream" });
+      fs.createReadStream(file).pipe(res);
+      return;
+    }
+
+    /* --- health --- */
+    if (req.method === "GET" && p === "/api/health") {
+      return send(res, 200, {
+        ok: true,
+        monnify_configured: !!(process.env.MONNIFY_API_KEY && process.env.MONNIFY_SECRET_KEY && process.env.MONNIFY_CONTRACT_CODE),
+        monnify_env: process.env.MONNIFY_ENV || "sandbox",
+        vtpass_configured: !!(process.env.VTPASS_API_KEY && process.env.VTPASS_SECRET_KEY),
+        vtpass_env: process.env.VTPASS_ENV || "sandbox"
+      });
+    }
+
+    /* --- auth: sign up / sign in --- */
+    if (req.method === "POST" && p === "/api/auth/signup") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = loadDB();
+      const user = createUser(db, b.email, b.name, b.password);
+      const token = issueToken(db, user);
+      saveDB(db);
+      return send(res, 200, { ok: true, token, email: user.email, name: user.name });
+    }
+    if (req.method === "POST" && p === "/api/auth/login") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = loadDB();
+      const email = String(b.email || "").trim().toLowerCase();
+      const user = db.users[email];
+      if (!checkPassword(user, b.password)) return send(res, 401, { error: "wrong email or password" });
+      const token = issueToken(db, user);
+      saveDB(db);
+      return send(res, 200, { ok: true, token, email: user.email, name: user.name });
+    }
+
+    /* --- wallet read --- */
+    if (req.method === "GET" && p === "/api/wallet") {
+      const db = loadDB();
+      const user = authUser(db, req);
+      return send(res, 200, { balance: user.balance, accounts: user.accounts, transactions: user.transactions, ref: user.ref });
+    }
+
+    /* --- create virtual account (Monnify reserved account) --- */
+    if (req.method === "POST" && p === "/api/virtual-account") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = loadDB();
+      const user = authUser(db, req);
+      if (b.name) user.name = b.name;
+      if (!user.accounts.length) {
+        const acct = await createReservedAccount(user, { bvn: b.bvn, nin: b.nin });
+        user.accounts = (acct.accounts || []).map(a => ({ bankName: a.bankName, bankCode: a.bankCode, accountNumber: a.accountNumber }));
+      }
+      saveDB(db);
+      return send(res, 200, { accounts: user.accounts });
+    }
+
+    /* --- VTpass plan variations (data, cable) --- */
+    if (req.method === "GET" && p === "/api/variations") {
+      const serviceID = url.searchParams.get("serviceID") || "";
+      const r = await fetch(VTPASS_BASE + "/service-variations?serviceID=" + encodeURIComponent(serviceID), {
+        headers: {
+          "api-key": process.env.VTPASS_API_KEY || "",
+          "public-key": process.env.VTPASS_PUBLIC_KEY || ""
+        }
+      });
+      const j = await r.json().catch(() => ({}));
+      return send(res, 200, j);
+    }
+
+    /* --- bank list (for withdrawal) --- */
+    if (req.method === "GET" && p === "/api/banks") {
+      const j = await monnify("GET", "/api/v1/banks");
+      return send(res, 200, j);
+    }
+
+    /* --- pay a bill via VTpass --- */
+    if (req.method === "POST" && p === "/api/pay") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = loadDB();
+      const user = authUser(db, req);
+      const amount = naira(b.amount);
+
+      let serviceID, billersCode, phone, variationCode = b.variationCode, subscriptionType;
+      if (b.kind === "airtime") {
+        serviceID = VTPASS_SERVICE.airtime[b.network];
+        billersCode = phone = b.phone;
+      } else if (b.kind === "data") {
+        serviceID = VTPASS_SERVICE.data[b.network];
+        billersCode = phone = b.phone;
+      } else if (b.kind === "cable") {
+        serviceID = VTPASS_SERVICE.cable[b.provider];
+        billersCode = b.smartcard;
+        phone = b.phone || user.phone || "08000000000";
+        subscriptionType = "change";
+      } else if (b.kind === "electricity") {
+        serviceID = VTPASS_SERVICE.electricity[b.disco];
+        billersCode = b.meter;
+        phone = b.phone || user.phone || "08000000000";
+      } else {
+        return send(res, 400, { error: "unknown kind" });
+      }
+      if (!serviceID) return send(res, 400, { error: "unknown provider/network" });
+      if (!billersCode) return send(res, 400, { error: "missing number" });
+      if (!process.env.VTPASS_API_KEY) return send(res, 400, { error: "VTpass not configured: add VTPASS_API_KEY and VTPASS_SECRET_KEY to .env" });
+
+      debit(user, amount, "VTpass " + b.kind + " (" + serviceID + ")", "pending");
+      saveDB(db);
+
+      let j;
+      try {
+        j = await vtpassPay({ serviceID, billersCode, variationCode, amount, phone, subscriptionType });
+      } catch (e) {
+        credit(user, amount, "Refund: VTpass request failed", "refund");
+        saveDB(db);
+        return send(res, 502, { error: "VTpass request failed", detail: String(e.message || e) });
+      }
+
+      if (j && j.code === "000") {
+        user.transactions[0].ref = (j.content && j.content.transactions && j.content.transactions.transactionId) || "ok";
+        saveDB(db);
+        return send(res, 200, { ok: true, vtpass: j });
+      }
+      // failed or pending -> refund so the wallet is never wrongly charged
+      credit(user, amount, "Refund: VTpass did not complete", "refund");
+      saveDB(db);
+      return send(res, 402, { ok: false, error: (j && (j.response_description || j.response_description || "VTpass declined")), code: j && j.code, vtpass: j });
+    }
+
+    /* --- withdraw to a Nigerian bank via Monnify disbursement --- */
+    if (req.method === "POST" && p === "/api/withdraw") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = loadDB();
+      const user = authUser(db, req);
+      const amount = naira(b.amount);
+      if (!/^\d{10}$/.test(String(b.accountNumber || ""))) return send(res, 400, { error: "account number must be 10 digits" });
+      if (!b.bankCode) return send(res, 400, { error: "bankCode required" });
+      if (amount > user.balance) return send(res, 400, { error: "insufficient balance" });
+
+      debit(user, amount, "Withdrawal to " + (b.accountName || b.accountNumber), "pending");
+      saveDB(db);
+
+      let j;
+      try {
+        j = await withdraw(user, b);
+      } catch (e) {
+        credit(user, amount, "Refund: withdrawal request failed", "refund");
+        saveDB(db);
+        return send(res, 502, { error: "withdrawal request failed", detail: String(e.message || e) });
+      }
+      if (j && j.requestSuccessful) {
+        user.transactions[0].ref = (j.responseBody && j.responseBody.reference) || "pending";
+        saveDB(db);
+        return send(res, 200, { ok: true, monnify: j });
+      }
+      credit(user, amount, "Refund: withdrawal declined", "refund");
+      saveDB(db);
+      return send(res, 402, { ok: false, error: (j && j.responseMessage) || "Monnify declined the transfer", monnify: j });
+    }
+
+    /* --- Monnify webhook: credit the wallet when a transfer lands --- */
+    if (req.method === "POST" && p === "/api/webhooks/monnify") {
+      const raw = await readBody(req); // must be raw bytes for signature check
+      const sig = req.headers["monnify-signature"];
+      const secret = process.env.MONNIFY_SECRET_KEY || "";
+      if (sig && secret) {
+        const expected = crypto.createHmac("sha512", secret).update(raw).digest();
+        const given = Buffer.from(String(sig).trim(), "hex");
+        if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+          return send(res, 401, { error: "bad signature" });
+        }
+      } else if ((process.env.MONNIFY_ENV || "sandbox") === "live") {
+        return send(res, 401, { error: "missing signature" });
+      }
+      const note = JSON.parse(raw.toString() || "{}");
+      const d = note.eventData || {};
+      const ref = d.transactionReference || d.paymentReference;
+      const db = loadDB();
+      if (note.eventType === "SUCCESSFUL_TRANSACTION" && ref && !db.seenRefs.includes(ref)) {
+        const user = Object.values(db.users).find(u => u.ref === d.accountReference);
+        if (user) {
+          credit(user, Number(d.amountPaid || d.settlementAmount || 0), "Wallet funding (bank transfer)", ref);
+          db.seenRefs.push(ref);
+          if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
+          saveDB(db);
+        }
+      }
+      return send(res, 200, { ok: true });
+    }
+
+    /* --- admin panel --- */
+    if (p.startsWith("/api/admin/")) {
+      const expected = process.env.ADMIN_PASSWORD || "";
+      if (!expected) return send(res, 503, { error: "Set ADMIN_PASSWORD in .env to use the admin panel" });
+      if (String(req.headers["x-admin-password"] || "") !== expected) return send(res, 401, { error: "wrong admin password" });
+
+      if (req.method === "GET" && p === "/api/admin/summary") {
+        const db = loadDB();
+        const users = Object.values(db.users);
+        return send(res, 200, {
+          users: users.length,
+          total_balance: users.reduce((s, u) => s + (Number(u.balance) || 0), 0),
+          transactions: users.reduce((s, u) => s + (u.transactions ? u.transactions.length : 0), 0),
+          monnify_env: process.env.MONNIFY_ENV || "sandbox",
+          vtpass_env: process.env.VTPASS_ENV || "sandbox"
+        });
+      }
+      if (req.method === "GET" && p === "/api/admin/users") {
+        const db = loadDB();
+        const users = Object.values(db.users).map(u => ({ email: u.email, name: u.name, balance: u.balance, txn_count: u.transactions ? u.transactions.length : 0 }));
+        return send(res, 200, { users: users.sort((a, b) => b.balance - a.balance) });
+      }
+      if (req.method === "GET" && p === "/api/admin/user") {
+        const db = loadDB();
+        const email = String(url.searchParams.get("email") || "").toLowerCase();
+        const u = db.users[email];
+        if (!u) return send(res, 404, { error: "no such user" });
+        return send(res, 200, { user: u });
+      }
+      if (req.method === "POST" && p === "/api/admin/adjust") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = loadDB();
+        const email = String(b.email || "").toLowerCase();
+        const u = db.users[email];
+        if (!u) return send(res, 404, { error: "no such user" });
+        const amt = Number(b.amount);
+        if (!isFinite(amt) || amt === 0) return send(res, 400, { error: "invalid amount" });
+        if (u.balance + amt < 0) return send(res, 400, { error: "would make balance negative" });
+        u.balance = Math.round((u.balance + amt) * 100) / 100;
+        u.transactions.unshift({ at: new Date().toISOString(), label: "Admin: " + (b.note || "adjustment"), amount: amt, ref: "admin" });
+        if (u.transactions.length > 200) u.transactions.length = 200;
+        saveDB(db);
+        return send(res, 200, { ok: true, balance: u.balance });
+      }
+    }
+
+    send(res, 404, { error: "not found" });
+  } catch (e) {
+    send(res, 400, { error: String(e.message || e) });
+  }
+});
+
+server.listen(PORT, () => {
+  console.log("NairaNet live server on http://localhost:" + PORT);
+  console.log("Monnify env:", process.env.MONNIFY_ENV || "sandbox", "| VTpass env:", process.env.VTPASS_ENV || "sandbox");
+});
