@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07120D">
+<title>NairaNet Admin</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;min-height:100%}
+  body{background:#07120D;color:#F4F1E7;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+  input,select,textarea{font:inherit}
+  .wrap{max-width:960px;margin:0 auto;padding:20px 16px 60px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 0 14px}
+  .brand{display:flex;align-items:center;gap:9px;font-size:18px;font-weight:800;letter-spacing:-.02em}
+  .brand .mark{width:28px;height:28px;border-radius:9px;background:linear-gradient(140deg,#C8F169,#7DCB3F);display:grid;place-items:center}
+  .muted{color:#93A398;font-size:12px}
+  .card{background:#11241C;border:1px solid rgba(255,255,255,.06);border-radius:20px;padding:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0 18px}
+  .stat{background:#11241C;border:1px solid rgba(255,255,255,.06);border-radius:18px;padding:14px}
+  .stat .k{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:#8FA396;font-weight:700}
+  .stat .v{font-size:22px;font-weight:800;letter-spacing:-.02em;margin-top:6px}
+  .field{margin-top:12px}
+  .field label{display:block;font-size:11px;font-weight:700;color:#8FA396;letter-spacing:.06em;text-transform:uppercase;margin-bottom:6px}
+  .field input,.field select{width:100%;background:#0D1F18;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:12px 13px;color:#F4F1E7;font-size:14px;outline:none}
+  .field input:focus,.field select:focus{border-color:#C8F169}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;font-weight:700;padding:12px 16px;border-radius:12px;font-size:13px}
+  .btn-primary{background:#C8F169;color:#07120D}
+  .btn-ghost{background:rgba(255,255,255,.08)}
+  .btn.sm{padding:8px 12px;font-size:12px;border-radius:10px}
+  .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+  .toolbar input{flex:1;min-width:180px;background:#0D1F18;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:11px 13px;color:#F4F1E7;font-size:14px;outline:none}
+  .user{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer}
+  .user:last-child{border-bottom:0}
+  .user .e{font-size:14px;font-weight:700}
+  .user .s{font-size:11px;color:#8FA396;margin-top:2px}
+  .user .b{font-size:14px;font-weight:800;color:#C8F169;white-space:nowrap}
+  .txn{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid rgba(255,255,255,.05);font-size:12px}
+  .txn:last-child{border-bottom:0}
+  .txn .a.in{color:#C8F169;font-weight:800}
+  .txn .a.out{color:#F4F1E7;font-weight:800}
+  .pill{font-size:10px;font-weight:700;padding:3px 8px;border-radius:999px;background:rgba(200,241,105,.14);color:#C8F169}
+  .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+  @media(max-width:560px){.row2{grid-template-columns:1fr}}
+  #detail{display:none;margin-top:14px}
+  #detail.show{display:block}
+  .back{font-size:12px;color:#C8F169;font-weight:700;margin-bottom:8px}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);background:#1B3529;border:1px solid rgba(200,241,105,.25);padding:10px 14px;border-radius:12px;font-size:12px;font-weight:600;opacity:0;transition:all .2s;pointer-events:none}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="mark"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#07120D" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l-1.2 11H7.2L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg></span>
+      NairaNet <span class="pill">Admin</span>
+    </div>
+    <button class="btn btn-ghost sm" id="logoutBtn" style="display:none">Sign out</button>
+  </header>
+
+  <div id="login" class="card" style="max-width:420px;margin:24px auto">
+    <div style="font-weight:800;font-size:16px">Admin sign-in</div>
+    <div class="muted" style="margin-top:4px">Enter the admin password from your .env file.</div>
+    <div class="field"><label>Password</label><input id="pw" type="password" autocomplete="current-password"></div>
+    <button class="btn btn-primary" id="loginBtn" style="width:100%;margin-top:14px">Sign in</button>
+  </div>
+
+  <div id="dash" style="display:none">
+    <div class="grid">
+      <div class="stat"><div class="k">Users</div><div class="v" id="sUsers">—</div></div>
+      <div class="stat"><div class="k">Wallet balances</div><div class="v" id="sBal">—</div></div>
+      <div class="stat"><div class="k">Transactions</div><div class="v" id="sTxns">—</div></div>
+      <div class="stat"><div class="k">Environment</div><div class="v" id="sEnv" style="font-size:15px">—</div></div>
+    </div>
+
+    <div class="card">
+      <div class="toolbar">
+        <input id="q" placeholder="Search users by email…">
+        <button class="btn btn-ghost sm" id="refreshBtn">Refresh</button>
+      </div>
+      <div id="users"><div class="muted">Loading…</div></div>
+    </div>
+
+    <div class="card" id="detail">
+      <button class="back" id="backBtn">← All users</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <div>
+          <div style="font-weight:800;font-size:16px" id="dEmail"></div>
+          <div class="muted" id="dRef"></div>
+        </div>
+        <div style="font-size:22px;font-weight:800;color:#C8F169" id="dBal"></div>
+      </div>
+      <div class="row2" style="margin-top:12px">
+        <div>
+          <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Credit / adjust wallet</div>
+          <div class="field"><label>Amount (₦, negative debits)</label><input id="amt" type="number" placeholder="e.g. 5000 or -2000"></div>
+          <div class="field"><label>Note</label><input id="note" placeholder="e.g. top-up on behalf"></div>
+          <button class="btn btn-primary sm" id="creditBtn" style="margin-top:10px">Apply adjustment</button>
+        </div>
+        <div>
+          <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Accounts</div>
+          <div id="dAccts" style="margin-top:8px;font-size:12px"></div>
+        </div>
+      </div>
+      <div style="margin-top:14px">
+        <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Transactions</div>
+        <div id="dTxns"></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function(){
+  "use strict";
+  var $ = function(s){ return document.querySelector(s); };
+  var pw = sessionStorage.getItem("nn-admin-pw") || "";
+  var current = null;
+
+  function fmt(n){ return "₦" + Math.round(Number(n)||0).toLocaleString("en-US"); }
+  function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+  var tt;
+  function toast(m){ var t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(function(){ t.classList.remove("show"); }, 2200); }
+
+  function adminApi(path, opts){
+    opts = opts || {};
+    var h = { "x-admin-password": pw };
+    if (opts.body) h["Content-Type"] = "application/json";
+    return fetch(path, { method: opts.method || "GET", headers: h, body: opts.body ? JSON.stringify(opts.body) : undefined })
+      .then(function(r){ return r.json().then(function(j){ return { ok: r.ok, status: r.status, data: j }; }); });
+  }
+
+  function showLogin(){
+    $("#login").style.display = "block";
+    $("#dash").style.display = "none";
+    $("#logoutBtn").style.display = "none";
+  }
+  function showDash(){
+    $("#login").style.display = "none";
+    $("#dash").style.display = "block";
+    $("#logoutBtn").style.display = "inline-flex";
+    load();
+  }
+
+  function load(){
+    adminApi("/api/admin/summary").then(function(r){
+      if (!r.ok){ if (r.status === 401 || r.status === 403){ pw = ""; sessionStorage.removeItem("nn-admin-pw"); showLogin(); toast("Wrong password"); } return; }
+      var d = r.data;
+      $("#sUsers").textContent = d.users;
+      $("#sBal").textContent = fmt(d.total_balance);
+      $("#sTxns").textContent = d.transactions;
+      $("#sEnv").textContent = (d.monnify_env || "sandbox") + " · " + (d.vtpass_env || "sandbox");
+    });
+    loadUsers();
+  }
+
+  function loadUsers(){
+    var q = $("#q").value.trim().toLowerCase();
+    adminApi("/api/admin/users").then(function(r){
+      if (!r.ok) return;
+      var list = (r.data.users || []).filter(function(u){ return !q || u.email.indexOf(q) >= 0; });
+      if (!list.length){ $("#users").innerHTML = '<div class="muted">No users yet.</div>'; return; }
+      $("#users").innerHTML = list.map(function(u){
+        return '<div class="user" data-email="' + esc(u.email) + '">' +
+          '<div><div class="e">' + esc(u.email) + '</div><div class="s">' + esc(u.name || "") + ' · ' + (u.txn_count || 0) + ' txns</div></div>' +
+          '<div class="b">' + fmt(u.balance) + '</div></div>';
+      }).join("");
+    });
+  }
+
+  function openUser(email){
+    current = email;
+    adminApi("/api/admin/user?email=" + encodeURIComponent(email)).then(function(r){
+      if (!r.ok){ toast(r.data.error || "Could not load user"); return; }
+      var u = r.data.user;
+      $("#dEmail").textContent = u.email;
+      $("#dRef").textContent = (u.name || "") + " · ref " + u.ref;
+      $("#dBal").textContent = fmt(u.balance);
+      $("#dAccts").innerHTML = (u.accounts && u.accounts.length)
+        ? u.accounts.map(function(a){ return '<div>' + esc(a.bankName) + ' · ' + esc(a.accountNumber) + '</div>'; }).join("")
+        : '<span class="muted">No funding account</span>';
+      $("#dTxns").innerHTML = (u.transactions && u.transactions.length)
+        ? u.transactions.map(function(t){
+            var inFlow = t.amount >= 0;
+            return '<div class="txn"><div><div>' + esc(t.label) + '</div><div class="muted" style="font-size:10px">' + esc(t.at || "") + (t.ref ? ' · ' + esc(t.ref) : '') + '</div></div>' +
+              '<div class="a ' + (inFlow ? "in" : "out") + '">' + (inFlow ? "+" : "-") + fmt(Math.abs(t.amount)) + '</div></div>';
+          }).join("")
+        : '<div class="muted">No transactions</div>';
+      $("#detail").classList.add("show");
+      $("#detail").scrollIntoView({ behavior:"smooth", block:"start" });
+    });
+  }
+
+  $("#loginBtn").onclick = function(){
+    pw = $("#pw").value;
+    if (!pw){ toast("Enter the password"); return; }
+    sessionStorage.setItem("nn-admin-pw", pw);
+    adminApi("/api/admin/summary").then(function(r){
+      if (r.ok){ toast("Signed in"); showDash(); }
+      else { pw = ""; sessionStorage.removeItem("nn-admin-pw"); toast("Wrong password"); }
+    });
+  };
+  $("#pw").addEventListener("keydown", function(e){ if (e.key === "Enter") $("#loginBtn").click(); });
+  $("#logoutBtn").onclick = function(){ pw = ""; sessionStorage.removeItem("nn-admin-pw"); showLogin(); };
+  $("#refreshBtn").onclick = load;
+  $("#q").oninput = loadUsers;
+  $("#users").onclick = function(e){
+    var el = e.target.closest(".user");
+    if (el) openUser(el.getAttribute("data-email"));
+  };
+  $("#backBtn").onclick = function(){ $("#detail").classList.remove("show"); };
+  $("#creditBtn").onclick = function(){
+    if (!current) return;
+    var amt = parseFloat($("#amt").value);
+    if (!amt){ toast("Enter an amount"); return; }
+    adminApi("/api/admin/adjust", { method:"POST", body:{ email: current, amount: amt, note: $("#note").value || "Admin adjustment" } })
+      .then(function(r){
+        if (r.ok){ toast("Wallet updated"); $("#amt").value = ""; $("#note").value = ""; openUser(current); load(); }
+        else toast(r.data.error || "Adjustment failed");
+      });
+  };
+  if (pw) showDash(); else showLogin();
+})();
+</script>
+</body>
+</html>
