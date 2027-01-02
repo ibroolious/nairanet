@@ -2,7 +2,9 @@
 "use strict";
 /*
  * NairaNet live backend — zero dependencies (Node 18+; uses built-in fetch).
- * Monnify: virtual accounts, payouts, webhook crediting.
+ * Funding accounts + payouts: Paystack (dedicated virtual accounts, transfers, webhook)
+ *   or Monnify (reserved accounts, disbursements, webhook) — whichever keys are set;
+ *   Paystack wins when PAYSTACK_SECRET_KEY is present.
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -30,6 +32,7 @@ const PORT = Number(process.env.PORT || 8080);
 const DB_FILE = path.join(__dirname, "data.json");
 const MONNIFY_BASE = process.env.MONNIFY_ENV === "live" ? "https://api.monnify.com" : "https://sandbox.monnify.com";
 const VTPASS_BASE = process.env.VTPASS_ENV === "live" ? "https://vtpass.com/api" : "https://sandbox.vtpass.com/api";
+const PAYSTACK_BASE = "https://api.paystack.co";
 
 /* ---------- tiny JSON wallet store ---------- */
 function loadDB() {
@@ -169,6 +172,83 @@ async function withdraw(user, { bankCode, accountNumber, accountName, amount }) 
   return monnify("POST", "/api/v2/disbursements/single", body);
 }
 
+/* ---------- Paystack (funding accounts + payouts) ---------- */
+function paystackOn() {
+  return !!(process.env.PAYSTACK_SECRET_KEY || "").trim();
+}
+function paystackLive() {
+  return (process.env.PAYSTACK_ENV || "").toLowerCase() === "live" || /^sk_live_/.test(process.env.PAYSTACK_SECRET_KEY || "");
+}
+
+async function paystack(method, pathname, body) {
+  const r = await fetch(PAYSTACK_BASE + pathname, {
+    method,
+    headers: { Authorization: "Bearer " + (process.env.PAYSTACK_SECRET_KEY || "").trim(), "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  return r.json().catch(() => ({ status: false, message: "Paystack HTTP " + r.status }));
+}
+
+function splitName(full) {
+  const parts = String(full || "").trim().split(/\s+/).filter(Boolean);
+  return { first: parts[0] || "NairaNet", last: parts.slice(1).join(" ") || "User" };
+}
+
+async function paystackCustomer(user) {
+  if (user.paystackCustomer) return user.paystackCustomer;
+  const n = splitName(user.name);
+  const c = await paystack("POST", "/customer", { email: user.email, first_name: n.first, last_name: n.last });
+  if (c && c.status && c.data && c.data.customer_code) return c.data.customer_code;
+  const f = await paystack("GET", "/customer?email=" + encodeURIComponent(user.email));
+  if (f && f.status && f.data && f.data.customer_code) return f.data.customer_code;
+  throw new Error("Paystack customer: " + ((c && c.message) || "could not create customer"));
+}
+
+async function createPaystackAccount(user) {
+  const customer = await paystackCustomer(user);
+  user.paystackCustomer = customer;
+  const preferred = process.env.PAYSTACK_PREFERRED_BANK || (paystackLive() ? "titan-paystack" : "test-bank");
+  const j = await paystack("POST", "/dedicated_account", { customer, preferred_bank: preferred });
+  if (!j || !j.status || !j.data || !j.data.account_number) {
+    throw new Error("Paystack dedicated account: " + ((j && j.message) || "no account returned"));
+  }
+  const d = j.data;
+  return {
+    accounts: [{
+      bankName: (d.bank && d.bank.name) || "Paystack",
+      bankCode: (d.bank && d.bank.slug) || "",
+      accountNumber: d.account_number,
+      accountName: d.account_name || ""
+    }]
+  };
+}
+
+async function paystackWithdraw(user, { bankCode, accountNumber, accountName, amount }) {
+  const rc = await paystack("POST", "/transferrecipient", {
+    type: "nuban",
+    name: String(accountName || user.name || "NairaNet user"),
+    account_number: String(accountNumber),
+    bank_code: String(bankCode),
+    currency: "NGN"
+  });
+  if (!rc || !rc.status || !rc.data || !rc.data.recipient_code) {
+    throw new Error("Paystack recipient: " + ((rc && rc.message) || "could not create recipient"));
+  }
+  const reference = "nn_wd_" + Date.now() + "_" + crypto.randomBytes(4).toString("hex");
+  const t = await paystack("POST", "/transfer", {
+    source: "balance",
+    amount: Math.round(Number(amount) * 100),
+    recipient: rc.data.recipient_code,
+    reason: "NairaNet withdrawal",
+    reference
+  });
+  if (t && t.status === false && /otp/i.test(String(t.message || ""))) {
+    // live transfers sometimes need OTP approval in the dashboard — surface the message to the admin
+    return { ok: false, reference, message: String(t.message || "Paystack requested transfer approval") };
+  }
+  return { ok: !!(t && t.status), reference, message: (t && t.message) || "Paystack declined the transfer" };
+}
+
 /* ---------- VTpass ---------- */
 const VTPASS_SERVICE = {
   airtime: { MTN: "mtn", Airtel: "airtel", Glo: "glo", "9mobile": "etisalat" },
@@ -241,6 +321,42 @@ function debit(user, amount, label, ref) {
   if (user.transactions.length > 200) user.transactions.length = 200;
 }
 
+/* ---------- index.html serve-time patch: drop a dead session token instead of hanging on "Loading wallet…" ---------- */
+const IDX_OLD_FETCH = [
+  "  function fetchWallet(){",
+  "    if (!LIVE.token){ render(); return; }",
+  '    api("/api/wallet").then(function(r){',
+  "      if (r.ok){ LIVE.wallet = r.data; render(); }",
+  '      else { toast(r.data.error || "Could not load wallet"); render(); }',
+  '    }).catch(function(){ toast("Server unreachable"); });',
+  "  }"
+].join("\n");
+const IDX_NEW_FETCH = [
+  "  function fetchWallet(){",
+  "    if (!LIVE.token){ render(); return; }",
+  '    LIVE.err = "";',
+  '    api("/api/wallet").then(function(r){',
+  "      if (r.ok){ LIVE.wallet = r.data; render(); }",
+  '      else if (r.status === 401){',
+  '        LIVE.token = ""; LIVE.email = ""; LIVE.wallet = null;',
+  '        try { localStorage.removeItem("nn-token"); localStorage.removeItem("nn-email"); } catch(e){}',
+  '        window._authMode = "in"; render();',
+  "      }",
+  '      else { LIVE.err = (r.data && r.data.error) || "Could not load wallet"; render(); }',
+  '    }).catch(function(){ LIVE.err = "Server unreachable"; render(); });',
+  "  }"
+].join("\n");
+const IDX_LOADING = '<div class="sec-head" style="margin-top:12px"><h2>Loading wallet…</h2></div>';
+const IDX_ERR_LOADING = "' + (LIVE.err ? '<div class=\"sec-head\" style=\"margin-top:12px\"><h2>Could not load your wallet</h2></div><div class=\"muted\" style=\"font-size:13px\">' + esc(LIVE.err) + '</div><button class=\"btn btn-primary\" style=\"width:100%;margin-top:12px\" data-a=\"live-retry\">Try again</button>' : '<div class=\"sec-head\" style=\"margin-top:12px\"><h2>Loading wallet…</h2></div>') + '";
+function patchIndex(html) {
+  if (html.includes("data-a=\"live-retry\"")) return html;
+  html = html.replace(IDX_OLD_FETCH, IDX_NEW_FETCH);
+  html = html.replace(IDX_LOADING, IDX_ERR_LOADING);
+  html = html.replace('if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }',
+    'if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }\n    if (a === "live-retry"){ LIVE.err = ""; render(); fetchWallet(); return; }');
+  return html;
+}
+
 /* ---------- HTTP server ---------- */
 const server = http.createServer(async (req, res) => {
   try {
@@ -262,6 +378,13 @@ const server = http.createServer(async (req, res) => {
       }
       const ext = path.extname(file);
       const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
+      if (ext === ".html") {
+        let html = fs.readFileSync(file, "utf8");
+        if (path.basename(file) === "index.html") html = patchIndex(html);
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
+        return;
+      }
       res.writeHead(200, { "Content-Type": types[ext] || "application/octet-stream" });
       fs.createReadStream(file).pipe(res);
       return;
@@ -274,7 +397,9 @@ const server = http.createServer(async (req, res) => {
         monnify_configured: !!(process.env.MONNIFY_API_KEY && process.env.MONNIFY_SECRET_KEY && process.env.MONNIFY_CONTRACT_CODE),
         monnify_env: process.env.MONNIFY_ENV || "sandbox",
         vtpass_configured: !!(process.env.VTPASS_API_KEY && process.env.VTPASS_SECRET_KEY),
-        vtpass_env: process.env.VTPASS_ENV || "sandbox"
+        vtpass_env: process.env.VTPASS_ENV || "sandbox",
+        paystack_configured: paystackOn(),
+        paystack_env: paystackOn() ? (paystackLive() ? "live" : "test") : null
       });
     }
 
@@ -307,7 +432,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { balance: user.balance, accounts: user.accounts, transactions: user.transactions, ref: user.ref });
     }
 
-    /* --- create virtual account (Monnify reserved account) --- */
+    /* --- create virtual account (Paystack dedicated account, or Monnify reserved account) --- */
     if (req.method === "POST" && p === "/api/virtual-account") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
@@ -315,7 +440,9 @@ const server = http.createServer(async (req, res) => {
       const user = authUser(db, req);
       if (b.name) user.name = b.name;
       if (!user.accounts.length) {
-        const acct = await createReservedAccount(user, { bvn: b.bvn, nin: b.nin });
+        const acct = paystackOn()
+          ? await createPaystackAccount(user)
+          : await createReservedAccount(user, { bvn: b.bvn, nin: b.nin });
         user.accounts = (acct.accounts || []).map(a => ({ bankName: a.bankName, bankCode: a.bankCode, accountNumber: a.accountNumber }));
       }
       saveDB(db);
@@ -337,6 +464,11 @@ const server = http.createServer(async (req, res) => {
 
     /* --- bank list (for withdrawal) --- */
     if (req.method === "GET" && p === "/api/banks") {
+      if (paystackOn()) {
+        const j = await paystack("GET", "/bank?country=nigeria&currency=NGN&type=nuban");
+        const list = (j && j.data) || [];
+        return send(res, 200, { responseBody: list.map(b => ({ name: b.name, code: b.code })) });
+      }
       const j = await monnify("GET", "/api/v1/banks");
       return send(res, 200, j);
     }
@@ -395,7 +527,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 402, { ok: false, error: (j && (j.response_description || j.response_description || "VTpass declined")), code: j && j.code, vtpass: j });
     }
 
-    /* --- withdraw to a Nigerian bank via Monnify disbursement --- */
+    /* --- withdraw to a Nigerian bank (Paystack transfer, or Monnify disbursement) --- */
     if (req.method === "POST" && p === "/api/withdraw") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
@@ -410,21 +542,24 @@ const server = http.createServer(async (req, res) => {
       saveDB(db);
 
       let j;
+      const ps = paystackOn();
       try {
-        j = await withdraw(user, b);
+        j = ps ? await paystackWithdraw(user, b) : await withdraw(user, b);
       } catch (e) {
         credit(user, amount, "Refund: withdrawal request failed", "refund");
         saveDB(db);
         return send(res, 502, { error: "withdrawal request failed", detail: String(e.message || e) });
       }
-      if (j && j.requestSuccessful) {
-        user.transactions[0].ref = (j.responseBody && j.responseBody.reference) || "pending";
+      const paid = ps ? !!(j && j.ok) : !!(j && j.requestSuccessful);
+      const ref = ps ? (j && j.reference) : (j && j.responseBody && j.responseBody.reference);
+      if (paid) {
+        user.transactions[0].ref = ref || "pending";
         saveDB(db);
-        return send(res, 200, { ok: true, monnify: j });
+        return send(res, 200, { ok: true, provider: ps ? "paystack" : "monnify", reference: ref });
       }
       credit(user, amount, "Refund: withdrawal declined", "refund");
       saveDB(db);
-      return send(res, 402, { ok: false, error: (j && j.responseMessage) || "Monnify declined the transfer", monnify: j });
+      return send(res, 402, { ok: false, error: (j && (j.message || j.responseMessage)) || "the bank declined the transfer" });
     }
 
     /* --- Monnify webhook: credit the wallet when a transfer lands --- */
@@ -457,6 +592,37 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true });
     }
 
+    /* --- Paystack webhook: credit the wallet when a bank transfer lands in a customer's account --- */
+    if (req.method === "POST" && p === "/api/webhooks/paystack") {
+      const raw = await readBody(req);
+      const secret = (process.env.PAYSTACK_SECRET_KEY || "").trim();
+      const sig = String(req.headers["x-paystack-signature"] || "").trim();
+      const expected = crypto.createHmac("sha512", secret).update(raw).digest("hex");
+      if (!secret || sig.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+        return send(res, 401, { error: "bad signature" });
+      }
+      const ev = JSON.parse(raw.toString() || "{}");
+      const d = ev.data || {};
+      if (ev.event === "charge.success" && d.status === "success") {
+        const ref = d.reference || (d.id != null ? "ps_" + d.id : "");
+        const db = loadDB();
+        if (!db.seenRefs) db.seenRefs = [];
+        if (ref && !db.seenRefs.includes(ref)) {
+          const acctNo = (d.authorization && d.authorization.receiver_bank_account_number) || "";
+          const email = String((d.customer && d.customer.email) || "").toLowerCase();
+          const users = Object.values(db.users);
+          const user = users.find(u => (u.accounts || []).some(a => String(a.accountNumber) === String(acctNo))) || (email && db.users[email]);
+          if (user) {
+            credit(user, Math.round(Number(d.amount || 0)) / 100, "Wallet funding (bank transfer)", ref);
+            db.seenRefs.push(ref);
+            if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
+            saveDB(db);
+          }
+        }
+      }
+      return send(res, 200, { ok: true });
+    }
+
     /* --- admin panel --- */
     if (p.startsWith("/api/admin/")) {
       const expected = process.env.ADMIN_PASSWORD || "";
@@ -471,7 +637,8 @@ const server = http.createServer(async (req, res) => {
           total_balance: users.reduce((s, u) => s + (Number(u.balance) || 0), 0),
           transactions: users.reduce((s, u) => s + (u.transactions ? u.transactions.length : 0), 0),
           monnify_env: process.env.MONNIFY_ENV || "sandbox",
-          vtpass_env: process.env.VTPASS_ENV || "sandbox"
+          vtpass_env: process.env.VTPASS_ENV || "sandbox",
+          paystack_env: paystackOn() ? (paystackLive() ? "live" : "test") : null
         });
       }
       if (req.method === "GET" && p === "/api/admin/users") {
@@ -512,5 +679,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log("NairaNet live server on http://localhost:" + PORT);
-  console.log("Monnify env:", process.env.MONNIFY_ENV || "sandbox", "| VTpass env:", process.env.VTPASS_ENV || "sandbox");
+  console.log("Funding provider:", paystackOn() ? ("Paystack " + (paystackLive() ? "live" : "test")) : ("Monnify " + (process.env.MONNIFY_ENV || "sandbox")), "| VTpass env:", process.env.VTPASS_ENV || "sandbox");
 });
