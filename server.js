@@ -7,6 +7,7 @@
  *   Paystack wins when PAYSTACK_SECRET_KEY is present.
  * Store: Upstash Redis REST when UPSTASH_REDIS_REST_URL/TOKEN are set, else data.json.
  * Referral: invite link per user; first deposit of ₦1,000+ pays ₦1,000 to both sides.
+ * Accounts: email + password, username, 4-digit transaction PIN (needed to pay or withdraw).
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -83,15 +84,20 @@ function genRefCode(db) {
   }
   return "NN" + Date.now().toString(36).toUpperCase();
 }
-function createUser(db, email, name, password, refCode) {
+function createUser(db, email, name, password, refCode, username, pin) {
   email = String(email || "").trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("valid email required");
   if (String(password || "").length < 6) throw new Error("password must be at least 6 characters");
   if (db.users[email]) throw new Error("an account with this email already exists");
+  username = String(username || "").trim().toLowerCase();
+  if (!/^[a-z0-9_]{3,20}$/.test(username)) throw new Error("username must be 3-20 letters, numbers or _");
+  if (Object.values(db.users).some(u => (u.username || "") === username)) throw new Error("that username is taken");
+  if (!/^\d{4}$/.test(String(pin || ""))) throw new Error("transaction PIN must be 4 digits");
   const salt = crypto.randomBytes(16).toString("hex");
   db.users[email] = {
     email,
     name: name || email.split("@")[0],
+    username,
     ref: "nn_" + crypto.randomBytes(6).toString("hex"),
     code: genRefCode(db),
     balance: 0,
@@ -99,6 +105,7 @@ function createUser(db, email, name, password, refCode) {
     transactions: [],
     salt,
     passwordHash: hashPassword(password, salt),
+    pinHash: hashPassword(String(pin), "pin:" + username),
     createdAt: new Date().toISOString()
   };
   if (refCode) {
@@ -125,6 +132,12 @@ function checkPassword(user, password) {
   if (!user || !user.salt || !user.passwordHash) return false;
   const expected = Buffer.from(user.passwordHash, "hex");
   const given = Buffer.from(hashPassword(password, user.salt), "hex");
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+function checkPin(user, pin) {
+  if (!user || !user.pinHash) return true; // older accounts without a PIN
+  const given = Buffer.from(hashPassword(String(pin || ""), "pin:" + (user.username || "")), "hex");
+  const expected = Buffer.from(user.pinHash, "hex");
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 function issueToken(db, user) {
@@ -376,7 +389,7 @@ function debit(user, amount, label, ref) {
   if (user.transactions.length > 200) user.transactions.length = 200;
 }
 
-/* ---------- index.html serve-time patch: dead-token fix + invite & earn card ---------- */
+/* ---------- index.html serve-time patch: dead-token fix, invite & earn card, username + PIN signup ---------- */
 const IDX_OLD_FETCH = [
   "  function fetchWallet(){",
   "    if (!LIVE.token){ render(); return; }",
@@ -447,6 +460,24 @@ function patchIndex(html) {
       '    if (a === "live-copyref"){ var rl = window._refLink || ""; try { navigator.clipboard.writeText(rl); toast("Referral link copied"); } catch(e) { toast(rl || "Open Me again"); } return; }'
     );
   }
+  if (!html.includes("authUser")) {
+    html = html.replace(
+      '(up ? \'<div class="field"><label>Full name</label><input id="authName" placeholder="Your name"></div>\' : \'\') +',
+      '(up ? \'<div class="field"><label>Full name</label><input id="authName" placeholder="Your name"></div><div class="field"><label>Username</label><input id="authUser" placeholder="e.g. ibroolious"></div><div class="field"><label>Transaction PIN (4 digits)</label><input id="authPin" type="password" inputmode="numeric" maxlength="4" placeholder="4 digits"></div>\' : \'\') +'
+    );
+    html = html.replace(
+      'var body = a === "live-signup" ? { name: nm, email: em, password: pwd, ref: rcode } : { email: em, password: pwd };',
+      'var body = a === "live-signup" ? { name: nm, email: em, password: pwd, ref: rcode, username: val("authUser"), pin: val("authPin") } : { email: em, password: pwd };'
+    );
+    html = html.replace(
+      '  function livePay(payload){\n    toast("Processing…");',
+      '  function livePay(payload){\n    if (!payload.pin){ var pp = window.prompt("Enter your 4-digit transaction PIN"); if (!pp) return; payload.pin = pp; }\n    toast("Processing…");'
+    );
+    html = html.replace(
+      'api("/api/withdraw", { method:"POST", body:{ bankCode: wb, accountNumber: wac, accountName: wnm, amount: wam } }).then(function(r){',
+      'var wpin = window.prompt("Enter your 4-digit transaction PIN"); if (!wpin) return;\n      api("/api/withdraw", { method:"POST", body:{ bankCode: wb, accountNumber: wac, accountName: wnm, amount: wam, pin: wpin } }).then(function(r){'
+    );
+  }
   return html;
 }
 
@@ -502,10 +533,10 @@ const server = http.createServer(async (req, res) => {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
       const db = await loadDB();
-      const user = createUser(db, b.email, b.name, b.password, b.ref);
+      const user = createUser(db, b.email, b.name, b.password, b.ref, b.username, b.pin);
       const token = issueToken(db, user);
       await saveDB(db);
-      return send(res, 200, { ok: true, token, email: user.email, name: user.name, code: user.code });
+      return send(res, 200, { ok: true, token, email: user.email, name: user.name, username: user.username, code: user.code });
     }
     if (req.method === "POST" && p === "/api/auth/login") {
       const raw = await readBody(req);
@@ -613,6 +644,7 @@ const server = http.createServer(async (req, res) => {
       if (!serviceID) return send(res, 400, { error: "unknown provider/network" });
       if (!billersCode) return send(res, 400, { error: "missing number" });
       if (!process.env.VTPASS_API_KEY) return send(res, 400, { error: "VTpass not configured: add VTPASS_API_KEY and VTPASS_SECRET_KEY to .env" });
+      if (!checkPin(user, b.pin)) return send(res, 403, { error: "wrong transaction PIN" });
 
       debit(user, amount, "VTpass " + b.kind + " (" + serviceID + ")", "pending");
       await saveDB(db);
@@ -647,6 +679,7 @@ const server = http.createServer(async (req, res) => {
       if (!/^\d{10}$/.test(String(b.accountNumber || ""))) return send(res, 400, { error: "account number must be 10 digits" });
       if (!b.bankCode) return send(res, 400, { error: "bankCode required" });
       if (amount > user.balance) return send(res, 400, { error: "insufficient balance" });
+      if (!checkPin(user, b.pin)) return send(res, 403, { error: "wrong transaction PIN" });
 
       debit(user, amount, "Withdrawal to " + (b.accountName || b.accountNumber), "pending");
       await saveDB(db);
