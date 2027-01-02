@@ -16,7 +16,7 @@
   .brand{display:flex;align-items:center;gap:9px;font-size:18px;font-weight:800;letter-spacing:-.02em}
   .brand .mark{width:28px;height:28px;border-radius:9px;background:linear-gradient(140deg,#C8F169,#7DCB3F);display:grid;place-items:center}
   .muted{color:#93A398;font-size:12px}
-  .card{background:#11241C;border:1px solid rgba(255,255,255,.06);border-radius:20px;padding:16px}
+  .card{background:#11241C;border:1px solid rgba(255,255,255,.06);border-radius:20px;padding:16px;margin-top:12px}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:12px 0 18px}
   .stat{background:#11241C;border:1px solid rgba(255,255,255,.06);border-radius:18px;padding:14px}
   .stat .k{font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:#8FA396;font-weight:700}
@@ -29,6 +29,7 @@
   .btn-primary{background:#C8F169;color:#07120D}
   .btn-ghost{background:rgba(255,255,255,.08)}
   .btn.sm{padding:8px 12px;font-size:12px;border-radius:10px}
+  .btn.danger{background:rgba(255,107,107,.16);color:#ff8b8b}
   .toolbar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
   .toolbar input{flex:1;min-width:180px;background:#0D1F18;border:1px solid rgba(255,255,255,.09);border-radius:12px;padding:11px 13px;color:#F4F1E7;font-size:14px;outline:none}
   .user{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid rgba(255,255,255,.06);cursor:pointer}
@@ -48,6 +49,7 @@
   .back{font-size:12px;color:#C8F169;font-weight:700;margin-bottom:8px}
   .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);background:#1B3529;border:1px solid rgba(200,241,105,.25);padding:10px 14px;border-radius:12px;font-size:12px;font-weight:600;opacity:0;transition:all .2s;pointer-events:none}
   .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  .btnrow{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 </style>
 </head>
 <body>
@@ -76,11 +78,24 @@
     </div>
 
     <div class="card">
+      <div class="btnrow" style="margin-top:0">
+        <button class="btn btn-ghost sm" id="maintBtn">Maintenance: off</button>
+        <button class="btn btn-ghost sm" id="txnBtn">All transactions</button>
+        <button class="btn btn-ghost sm" id="exportBtn">Export users CSV</button>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="toolbar">
         <input id="q" placeholder="Search users by email…">
         <button class="btn btn-ghost sm" id="refreshBtn">Refresh</button>
       </div>
       <div id="users"><div class="muted">Loading…</div></div>
+    </div>
+
+    <div class="card" id="allTxns" style="display:none">
+      <div style="font-weight:800">All transactions</div>
+      <div id="txnList" style="margin-top:8px"><div class="muted">Loading…</div></div>
     </div>
 
     <div class="card" id="detail">
@@ -98,12 +113,21 @@
           <div class="field"><label>Amount (₦, negative debits)</label><input id="amt" type="number" placeholder="e.g. 5000 or -2000"></div>
           <div class="field"><label>Note</label><input id="note" placeholder="e.g. top-up on behalf"></div>
           <button class="btn btn-primary sm" id="creditBtn" style="margin-top:10px">Apply adjustment</button>
-          <button class="btn btn-ghost sm" id="wipeBtn" style="margin-top:8px;color:#ff6b6b">Wipe this account</button>
         </div>
         <div>
           <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Accounts</div>
           <div id="dAccts" style="margin-top:8px;font-size:12px"></div>
+          <div class="btnrow">
+            <button class="btn btn-ghost sm" id="resetPwBtn">Reset password</button>
+            <button class="btn btn-ghost sm" id="resetPinBtn">Reset PIN</button>
+            <button class="btn btn-ghost sm" id="verifyBtn">Mark verified</button>
+            <button class="btn btn-ghost sm" id="editBtn">Edit profile</button>
+            <button class="btn btn-ghost sm" id="banBtn">Ban user</button>
+          </div>
         </div>
+      </div>
+      <div class="btnrow">
+        <button class="btn danger sm" id="wipeBtn">Wipe this account</button>
       </div>
       <div style="margin-top:14px">
         <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Transactions</div>
@@ -120,11 +144,12 @@
   var $ = function(s){ return document.querySelector(s); };
   var pw = sessionStorage.getItem("nn-admin-pw") || "";
   var current = null;
+  var currentUser = null;
 
   function fmt(n){ return "₦" + Math.round(Number(n)||0).toLocaleString("en-US"); }
   function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
   var tt;
-  function toast(m){ var t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(function(){ t.classList.remove("show"); }, 2200); }
+  function toast(m){ var t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(function(){ t.classList.remove("show"); }, 2400); }
 
   function adminApi(path, opts){
     opts = opts || {};
@@ -155,8 +180,11 @@
       $("#sTxns").textContent = d.transactions;
       $("#sEnv").textContent = (d.monnify_env || "sandbox") + " · " + (d.vtpass_env || "sandbox");
     });
+    adminApi("/api/admin/flags").then(function(r){ if (r.ok) setMaint(r.data.maintenance); });
     loadUsers();
   }
+
+  function setMaint(on){ var b = $("#maintBtn"); b.textContent = "Maintenance: " + (on ? "ON" : "off"); b.className = on ? "btn danger sm" : "btn btn-ghost sm"; b.setAttribute("data-on", on ? "1" : "0"); }
 
   function loadUsers(){
     var q = $("#q").value.trim().toLowerCase();
@@ -166,7 +194,7 @@
       if (!list.length){ $("#users").innerHTML = '<div class="muted">No users yet.</div>'; return; }
       $("#users").innerHTML = list.map(function(u){
         return '<div class="user" data-email="' + esc(u.email) + '">' +
-          '<div><div class="e">' + esc(u.email) + '</div><div class="s">' + esc(u.name || "") + ' · ' + (u.txn_count || 0) + ' txns</div></div>' +
+          '<div><div class="e">' + esc(u.email) + (u.banned ? ' <span class="pill">banned</span>' : '') + (u.verified === false ? ' <span class="pill">unverified</span>' : '') + '</div><div class="s">' + esc(u.name || "") + ' · ' + (u.txn_count || 0) + ' txns</div></div>' +
           '<div class="b">' + fmt(u.balance) + '</div></div>';
       }).join("");
     });
@@ -177,9 +205,11 @@
     adminApi("/api/admin/user?email=" + encodeURIComponent(email)).then(function(r){
       if (!r.ok){ toast(r.data.error || "Could not load user"); return; }
       var u = r.data.user;
+      currentUser = u;
       $("#dEmail").textContent = u.email;
-      $("#dRef").textContent = (u.name || "") + " · ref " + u.ref;
+      $("#dRef").textContent = (u.name || "") + " · " + (u.username || "") + " · ref " + u.ref;
       $("#dBal").textContent = fmt(u.balance);
+      $("#banBtn").textContent = u.banned ? "Unban user" : "Ban user";
       $("#dAccts").innerHTML = (u.accounts && u.accounts.length)
         ? u.accounts.map(function(a){ return '<div>' + esc(a.bankName) + ' · ' + esc(a.accountNumber) + '</div>'; }).join("")
         : '<span class="muted">No funding account</span>';
@@ -213,6 +243,30 @@
     if (el) openUser(el.getAttribute("data-email"));
   };
   $("#backBtn").onclick = function(){ $("#detail").classList.remove("show"); };
+  $("#maintBtn").onclick = function(){
+    var on = $("#maintBtn").getAttribute("data-on") === "1";
+    if (!on && !window.confirm("Put NairaNet in maintenance mode? Users will see a back-soon page.")) return;
+    adminApi("/api/admin/flags", { method:"POST", body:{ maintenance: !on } }).then(function(r){ if (r.ok){ setMaint(r.data.maintenance); toast(r.data.maintenance ? "Maintenance mode on" : "Site is back up"); } else toast(r.data.error || "Failed"); });
+  };
+  $("#txnBtn").onclick = function(){
+    var box = $("#allTxns"); box.style.display = box.style.display === "block" ? "none" : "block";
+    if (box.style.display !== "block") return;
+    adminApi("/api/admin/transactions").then(function(r){
+      if (!r.ok){ $("#txnList").innerHTML = '<div class="muted">Could not load</div>'; return; }
+      var list = r.data.transactions || [];
+      $("#txnList").innerHTML = list.length ? list.map(function(t){
+        var inFlow = t.amount >= 0;
+        return '<div class="txn"><div><div>' + esc(t.email) + ' · ' + esc(t.label) + '</div><div class="muted" style="font-size:10px">' + esc(t.at || "") + (t.ref ? ' · ' + esc(t.ref) : '') + '</div></div><div class="a ' + (inFlow ? "in" : "out") + '">' + (inFlow ? "+" : "-") + fmt(Math.abs(t.amount)) + '</div></div>';
+      }).join("") : '<div class="muted">No transactions yet</div>';
+    });
+  };
+  $("#exportBtn").onclick = function(){
+    fetch("/api/admin/export", { headers: { "x-admin-password": pw } }).then(function(r){ if (!r.ok) { toast("Export failed"); return; } return r.blob(); }).then(function(b){
+      if (!b) return;
+      var a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "nairanet-users.csv"; a.click();
+      toast("Exported");
+    });
+  };
   $("#creditBtn").onclick = function(){
     if (!current) return;
     var amt = parseFloat($("#amt").value);
@@ -222,6 +276,48 @@
         if (r.ok){ toast("Wallet updated"); $("#amt").value = ""; $("#note").value = ""; openUser(current); load(); }
         else toast(r.data.error || "Adjustment failed");
       });
+  };
+  $("#resetPwBtn").onclick = function(){
+    if (!current) return;
+    if (!window.confirm("Reset the password for " + current + "?")) return;
+    adminApi("/api/admin/reset-password", { method:"POST", body:{ email: current } }).then(function(r){
+      if (r.ok) window.alert("New password for " + current + ":\n\n" + r.data.password + "\n\nGive it to them; they can change it after signing in.");
+      else toast(r.data.error || "Failed");
+    });
+  };
+  $("#resetPinBtn").onclick = function(){
+    if (!current) return;
+    if (!window.confirm("Reset the transaction PIN for " + current + "?")) return;
+    adminApi("/api/admin/reset-pin", { method:"POST", body:{ email: current } }).then(function(r){
+      if (r.ok) window.alert("New transaction PIN for " + current + ":\n\n" + r.data.pin);
+      else toast(r.data.error || "Failed");
+    });
+  };
+  $("#verifyBtn").onclick = function(){
+    if (!current) return;
+    adminApi("/api/admin/verify-email", { method:"POST", body:{ email: current } }).then(function(r){
+      if (r.ok){ toast("Marked verified"); openUser(current); loadUsers(); } else toast(r.data.error || "Failed");
+    });
+  };
+  $("#banBtn").onclick = function(){
+    if (!current || !currentUser) return;
+    var nowBanned = !!currentUser.banned;
+    if (!nowBanned && !window.confirm("Ban " + current + "? They will be signed out and cannot sign in.")) return;
+    adminApi("/api/admin/ban", { method:"POST", body:{ email: current, banned: !nowBanned } }).then(function(r){
+      if (r.ok){ toast(r.data.banned ? "User banned" : "User unbanned"); openUser(current); loadUsers(); } else toast(r.data.error || "Failed");
+    });
+  };
+  $("#editBtn").onclick = function(){
+    if (!current || !currentUser) return;
+    var name = window.prompt("Full name", currentUser.name || "");
+    if (name === null) return;
+    var username = window.prompt("Username", currentUser.username || "");
+    if (username === null) return;
+    var newEmail = window.prompt("Email (change carefully)", currentUser.email);
+    if (newEmail === null) return;
+    adminApi("/api/admin/edit-user", { method:"POST", body:{ email: current, name: name, username: username, newEmail: newEmail } }).then(function(r){
+      if (r.ok){ toast("Profile updated"); current = r.data.email; openUser(current); loadUsers(); } else toast(r.data.error || "Failed");
+    });
   };
   $("#wipeBtn").onclick = function(){
     if (!current) return;
