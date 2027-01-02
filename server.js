@@ -420,7 +420,7 @@ function debit(user, amount, label, ref) {
   if (user.transactions.length > 200) user.transactions.length = 200;
 }
 
-/* ---------- index.html serve-time patch: dead-token fix, invite & earn card, username + PIN signup, email verify screen ---------- */
+/* ---------- index.html serve-time patch: dead-token fix, invite & earn card, username + PIN signup, email verify screen, account menu ---------- */
 const IDX_OLD_FETCH = [
   "  function fetchWallet(){",
   "    if (!LIVE.token){ render(); return; }",
@@ -521,6 +521,31 @@ function patchIndex(html) {
     html = html.replace(
       '    if (a === "live-auth-toggle"){',
       '    if (a === "live-verify-code"){\n      var vc = val("authCode");\n      if (!/^\\d{6}$/.test(vc)){ toast("Enter the 6-digit code"); return; }\n      api("/api/auth/verify-email", { method:"POST", body:{ email: LIVE.email, code: vc } }).then(function(r){\n        if (r.ok){ LIVE.token = r.data.token; LIVE.email = r.data.email; localStorage.setItem("nn-token", LIVE.token); localStorage.setItem("nn-email", LIVE.email); window._authMode = "in"; toast("Email verified"); fetchWallet(); }\n        else toast(r.data.error || "Wrong code");\n      }).catch(function(){ toast("Server unreachable"); });\n      return;\n    }\n    if (a === "live-resend-code"){\n      api("/api/auth/resend-code", { method:"POST", body:{ email: LIVE.email } }).then(function(r){\n        toast(r.ok ? "Code sent" : (r.data.error || "Could not resend"));\n      }).catch(function(){ toast("Server unreachable"); });\n      return;\n    }\n    if (a === "live-auth-toggle"){'
+    );
+  }
+  if (!html.includes("live-changepin")) {
+    html = html.replace(
+      '\'<div class="sec-head"><h2>Invite &amp; earn</h2></div>\' +',
+      '\'<div class="sec-head"><h2>Account</h2></div>\' +\n' +
+      '      \'<div class="cal">\' +\n' +
+      '      \'<div class="friend" data-a="live-tier"><span>Account tier</span><span class="muted">Tier 1 ›</span></div>\' +\n' +
+      '      \'<div class="friend" data-a="live-changepin"><span>Change transaction PIN</span><span class="muted">›</span></div>\' +\n' +
+      '      \'<div class="friend"><span>Biometric unlock on this device</span><button class="sm-btn" id="bioBtn" data-a="live-biometric">Off</button></div>\' +\n' +
+      '      \'<div class="friend" data-a="live-delete"><span style="color:#e5484d">Delete account</span><span class="muted">›</span></div>\' +\n' +
+      '      \'</div>\' +\n' +
+      '      \'<div class="sec-head"><h2>Invite &amp; earn</h2></div>\' +'
+    );
+    html = html.replace(
+      '    if (a === "live-copyref"){',
+      '    if (a === "live-tier"){ toast("Tier 1 — identity verification opens after launch"); return; }\n' +
+      '    if (a === "live-changepin"){ var op = window.prompt("Enter your current 4-digit PIN"); if (!op) return; var np = window.prompt("Enter your new 4-digit PIN"); if (!/^\\d{4}$/.test(np || "")){ toast("New PIN must be 4 digits"); return; } api("/api/auth/change-pin", { method:"POST", body:{ pin: op, newPin: np } }).then(function(r){ toast(r.ok ? "Transaction PIN changed" : (r.data.error || "Could not change PIN")); }).catch(function(){ toast("Server unreachable"); }); return; }\n' +
+      '    if (a === "live-biometric"){ var on = false; try { on = localStorage.getItem("nn-bio") !== "1"; localStorage.setItem("nn-bio", on ? "1" : "0"); } catch(e){} var bb = document.getElementById("bioBtn"); if (bb) bb.textContent = on ? "On" : "Off"; toast(on ? "Biometric unlock on for this device" : "Biometric unlock off"); return; }\n' +
+      '    if (a === "live-delete"){ if (!window.confirm("Delete your NairaNet account? This cannot be undone.")) return; var dp = window.prompt("Enter your 4-digit PIN to confirm"); if (!dp) return; api("/api/auth/delete-account", { method:"POST", body:{ pin: dp } }).then(function(r){ if (r.ok){ LIVE.token = ""; LIVE.email = ""; LIVE.wallet = null; try { localStorage.removeItem("nn-token"); localStorage.removeItem("nn-email"); } catch(e){} window._authMode = "in"; toast("Account deleted"); render(); } else toast(r.data.error || "Could not delete"); }).catch(function(){ toast("Server unreachable"); }); return; }\n' +
+      '    if (a === "live-copyref"){'
+    );
+    html = html.replace(
+      '    if (tab === "me") loadReferral();',
+      '    if (tab === "me"){ loadReferral(); var bbtn = document.getElementById("bioBtn"); if (bbtn){ try { bbtn.textContent = localStorage.getItem("nn-bio") === "1" ? "On" : "Off"; } catch(e){} } }'
     );
   }
   return html;
@@ -631,6 +656,32 @@ const server = http.createServer(async (req, res) => {
       const token = issueToken(db, user);
       await saveDB(db);
       return send(res, 200, { ok: true, token, email: user.email, name: user.name });
+    }
+
+    /* --- account: change PIN, delete account --- */
+    if (req.method === "POST" && p === "/api/auth/change-pin") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = await loadDB();
+      const user = authUser(db, req);
+      if (user.pinHash && !checkPin(user, b.pin)) return send(res, 403, { error: "current PIN is wrong" });
+      if (!/^\d{4}$/.test(String(b.newPin || ""))) return send(res, 400, { error: "new PIN must be 4 digits" });
+      user.pinHash = hashPassword(String(b.newPin), "pin:" + (user.username || ""));
+      await saveDB(db);
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === "POST" && p === "/api/auth/delete-account") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = await loadDB();
+      const user = authUser(db, req);
+      if (user.pinHash && !checkPin(user, b.pin)) return send(res, 403, { error: "PIN is wrong" });
+      if (Number(user.balance) > 0) return send(res, 400, { error: "withdraw your ₦" + Number(user.balance).toLocaleString() + " balance first" });
+      const email = user.email;
+      for (const [t, e] of Object.entries(db.sessions || {})) if (e === email) delete db.sessions[t];
+      delete db.users[email];
+      await saveDB(db);
+      return send(res, 200, { ok: true });
     }
 
     /* --- wallet read --- */
