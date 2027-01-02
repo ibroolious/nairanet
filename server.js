@@ -9,7 +9,7 @@
  * Referral: invite link per user; first deposit of ₦1,000+ pays ₦1,000 to both sides.
  * Accounts: email + password, username, 4-digit transaction PIN (needed to pay or withdraw).
  * Email: Brevo sends a 6-digit sign-up code; unverified accounts cannot sign in.
- * Admin: /admin panel (summary, users, adjust, delete-user, delete-user wipe).
+ * Admin: /admin panel (summary, users, adjust, delete-user wipe, reset password/PIN, verify email, ban, edit, transactions, CSV export, maintenance mode).
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -573,6 +573,14 @@ const server = http.createServer(async (req, res) => {
       }
       const ext = path.extname(file);
       const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".json": "application/json" };
+      if (path.basename(file) === "index.html") {
+        const sdb = await loadDB();
+        if (sdb.flags && sdb.flags.maintenance) {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end("<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>NairaNet</title></head><body style='background:#07120D;color:#F4F1E7;font-family:Arial,sans-serif;display:grid;place-items:center;height:100vh;margin:0;text-align:center'><div><div style='font-size:22px;font-weight:800'>NairaNet is getting an upgrade</div><div style='opacity:.7;margin-top:8px'>We will be back shortly.</div></div></body></html>");
+          return;
+        }
+      }
       if (ext === ".html") {
         let html = fs.readFileSync(file, "utf8");
         if (path.basename(file) === "index.html") html = patchIndex(html);
@@ -598,6 +606,12 @@ const server = http.createServer(async (req, res) => {
         email_configured: !!(process.env.BREVO_API_KEY || "").trim(),
         storage: redisOn() ? "upstash" : "local-file"
       });
+    }
+
+    /* --- maintenance mode: everything except health, admin and webhooks answers 503 --- */
+    if (!p.startsWith("/api/admin/") && !p.startsWith("/api/webhooks/")) {
+      const mdb = await loadDB();
+      if (mdb.flags && mdb.flags.maintenance) return send(res, 503, { error: "NairaNet is under maintenance — back soon" });
     }
 
     /* --- auth: sign up / sign in --- */
@@ -653,6 +667,7 @@ const server = http.createServer(async (req, res) => {
       const email = String(b.email || "").trim().toLowerCase();
       const user = db.users[email];
       if (!checkPassword(user, b.password)) return send(res, 401, { error: "wrong email or password" });
+      if (user && user.banned) return send(res, 403, { error: "this account is suspended" });
       if (user && user.verified === false) return send(res, 403, { error: "verify your email first", verify: true, email: user.email });
       const token = issueToken(db, user);
       await saveDB(db);
@@ -689,6 +704,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && p === "/api/wallet") {
       const db = await loadDB();
       const user = authUser(db, req);
+      if (user.banned) return send(res, 403, { error: "this account is suspended" });
       return send(res, 200, { balance: user.balance, accounts: user.accounts, transactions: user.transactions, ref: user.ref });
     }
 
@@ -755,6 +771,7 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(raw.toString() || "{}");
       const db = await loadDB();
       const user = authUser(db, req);
+      if (user.banned) return send(res, 403, { error: "this account is suspended" });
       const amount = naira(b.amount);
 
       let serviceID, billersCode, phone, variationCode = b.variationCode, subscriptionType;
@@ -810,6 +827,7 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(raw.toString() || "{}");
       const db = await loadDB();
       const user = authUser(db, req);
+      if (user.banned) return send(res, 403, { error: "this account is suspended" });
       const amount = naira(b.amount);
       if (!/^\d{10}$/.test(String(b.accountNumber || ""))) return send(res, 400, { error: "account number must be 10 digits" });
       if (!b.bankCode) return send(res, 400, { error: "bankCode required" });
@@ -911,6 +929,97 @@ const server = http.createServer(async (req, res) => {
       if (!expected) return send(res, 503, { error: "Set ADMIN_PASSWORD in .env to use the admin panel" });
       if (String(req.headers["x-admin-password"] || "") !== expected) return send(res, 401, { error: "wrong admin password" });
 
+      if (req.method === "POST" && p === "/api/admin/reset-password") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const u = db.users[String(b.email || "").toLowerCase()];
+        if (!u) return send(res, 404, { error: "no such user" });
+        const tmp = ("NN" + crypto.randomBytes(3).toString("hex")).toUpperCase() + "!";
+        u.salt = crypto.randomBytes(16).toString("hex");
+        u.passwordHash = hashPassword(tmp, u.salt);
+        for (const [t, e] of Object.entries(db.sessions || {})) if (e === u.email) delete db.sessions[t];
+        await saveDB(db);
+        return send(res, 200, { ok: true, password: tmp });
+      }
+      if (req.method === "POST" && p === "/api/admin/reset-pin") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const u = db.users[String(b.email || "").toLowerCase()];
+        if (!u) return send(res, 404, { error: "no such user" });
+        const pin = /^\d{4}$/.test(String(b.pin || "")) ? String(b.pin) : String(Math.floor(1000 + Math.random() * 9000));
+        u.pinHash = hashPassword(pin, "pin:" + (u.username || ""));
+        await saveDB(db);
+        return send(res, 200, { ok: true, pin });
+      }
+      if (req.method === "POST" && p === "/api/admin/verify-email") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const u = db.users[String(b.email || "").toLowerCase()];
+        if (!u) return send(res, 404, { error: "no such user" });
+        u.verified = true; delete u.code6; delete u.code6Exp;
+        await saveDB(db);
+        return send(res, 200, { ok: true });
+      }
+      if (req.method === "POST" && p === "/api/admin/ban") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const u = db.users[String(b.email || "").toLowerCase()];
+        if (!u) return send(res, 404, { error: "no such user" });
+        u.banned = !!b.banned;
+        if (u.banned) for (const [t, e] of Object.entries(db.sessions || {})) if (e === u.email) delete db.sessions[t];
+        await saveDB(db);
+        return send(res, 200, { ok: true, banned: u.banned });
+      }
+      if (req.method === "POST" && p === "/api/admin/edit-user") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const oldEmail = String(b.email || "").toLowerCase();
+        const u = db.users[oldEmail];
+        if (!u) return send(res, 404, { error: "no such user" });
+        if (b.name) u.name = String(b.name).trim();
+        if (b.username) u.username = String(b.username).trim().toLowerCase();
+        const newEmail = String(b.newEmail || "").trim().toLowerCase();
+        if (newEmail && newEmail !== oldEmail) {
+          if (db.users[newEmail]) return send(res, 400, { error: "that email is already used" });
+          u.email = newEmail; db.users[newEmail] = u; delete db.users[oldEmail];
+          for (const [t, e] of Object.entries(db.sessions || {})) if (e === oldEmail) db.sessions[t] = newEmail;
+        }
+        await saveDB(db);
+        return send(res, 200, { ok: true, email: u.email });
+      }
+      if (req.method === "GET" && p === "/api/admin/transactions") {
+        const db = await loadDB();
+        const all = [];
+        for (const u of Object.values(db.users)) for (const t of (u.transactions || [])) all.push({ email: u.email, at: t.at, label: t.label, amount: t.amount, ref: t.ref });
+        all.sort((a, b) => String(b.at).localeCompare(String(a.at)));
+        return send(res, 200, { transactions: all.slice(0, 300) });
+      }
+      if (req.method === "GET" && p === "/api/admin/export") {
+        const db = await loadDB();
+        const rows = [["email", "name", "username", "balance", "banned", "joined"]];
+        for (const u of Object.values(db.users)) rows.push([u.email, u.name || "", u.username || "", String(u.balance || 0), u.banned ? "yes" : "no", u.createdAt || ""]);
+        const csv = rows.map(r => r.map(c => '"' + String(c).replace(/"/g, '""') + '"').join(",")).join("\n");
+        res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="nairanet-users.csv"' });
+        res.end(csv); return;
+      }
+      if (req.method === "GET" && p === "/api/admin/flags") {
+        const db = await loadDB();
+        return send(res, 200, { maintenance: !!(db.flags && db.flags.maintenance) });
+      }
+      if (req.method === "POST" && p === "/api/admin/flags") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        db.flags = db.flags || {};
+        db.flags.maintenance = !!b.maintenance;
+        await saveDB(db);
+        return send(res, 200, { ok: true, maintenance: db.flags.maintenance });
+      }
       if (req.method === "GET" && p === "/api/admin/summary") {
         const db = await loadDB();
         const users = Object.values(db.users);
@@ -925,7 +1034,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === "GET" && p === "/api/admin/users") {
         const db = await loadDB();
-        const users = Object.values(db.users).map(u => ({ email: u.email, name: u.name, balance: u.balance, txn_count: u.transactions ? u.transactions.length : 0 }));
+        const users = Object.values(db.users).map(u => ({ email: u.email, name: u.name, balance: u.balance, banned: !!u.banned, verified: u.verified !== false, txn_count: u.transactions ? u.transactions.length : 0 }));
         return send(res, 200, { users: users.sort((a, b) => b.balance - a.balance) });
       }
       if (req.method === "GET" && p === "/api/admin/user") {
