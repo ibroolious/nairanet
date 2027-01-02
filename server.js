@@ -6,6 +6,7 @@
  *   or Monnify (reserved accounts, disbursements, webhook) — whichever keys are set;
  *   Paystack wins when PAYSTACK_SECRET_KEY is present.
  * Store: Upstash Redis REST when UPSTASH_REDIS_REST_URL/TOKEN are set, else data.json.
+ * Referral: invite link per user; first deposit of ₦1,000+ pays ₦1,000 to both sides.
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -73,7 +74,16 @@ async function saveDB(db) {
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString("hex");
 }
-function createUser(db, email, name, password) {
+function genRefCode(db) {
+  const abc = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (let tries = 0; tries < 50; tries++) {
+    let c = "";
+    for (const b of crypto.randomBytes(6)) c += abc[b % abc.length];
+    if (!Object.values(db.users).some(u => u.code === c)) return c;
+  }
+  return "NN" + Date.now().toString(36).toUpperCase();
+}
+function createUser(db, email, name, password, refCode) {
   email = String(email || "").trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error("valid email required");
   if (String(password || "").length < 6) throw new Error("password must be at least 6 characters");
@@ -83,6 +93,7 @@ function createUser(db, email, name, password) {
     email,
     name: name || email.split("@")[0],
     ref: "nn_" + crypto.randomBytes(6).toString("hex"),
+    code: genRefCode(db),
     balance: 0,
     accounts: [],
     transactions: [],
@@ -90,7 +101,25 @@ function createUser(db, email, name, password) {
     passwordHash: hashPassword(password, salt),
     createdAt: new Date().toISOString()
   };
+  if (refCode) {
+    const rc = String(refCode).trim().toUpperCase();
+    const referrer = Object.values(db.users).find(u => u.code === rc && u.email !== email);
+    if (referrer) db.users[email].referredBy = referrer.email;
+  }
   return db.users[email];
+}
+/* Referral: when an invited user makes a first deposit of at least ₦1,000, both they and the inviter get ₦1,000. */
+function maybeReferralBonus(db, user, amount) {
+  if (!user || !user.referredBy || user.referralDone) return;
+  if (Number(amount) < 1000) return;
+  const referrer = db.users[user.referredBy];
+  if (!referrer) return;
+  credit(user, 1000, "Referral bonus — welcome", "refbonus");
+  credit(referrer, 1000, "Referral bonus — " + user.email + " deposited ₦1,000", "refbonus");
+  user.referralDone = true;
+  referrer.referralEarned = (Number(referrer.referralEarned) || 0) + 1000;
+  if (!Array.isArray(referrer.referrals)) referrer.referrals = [];
+  referrer.referrals.push(user.email);
 }
 function checkPassword(user, password) {
   if (!user || !user.salt || !user.passwordHash) return false;
@@ -347,7 +376,7 @@ function debit(user, amount, label, ref) {
   if (user.transactions.length > 200) user.transactions.length = 200;
 }
 
-/* ---------- index.html serve-time patch: drop a dead session token instead of hanging on "Loading wallet…" ---------- */
+/* ---------- index.html serve-time patch: dead-token fix + invite & earn card ---------- */
 const IDX_OLD_FETCH = [
   "  function fetchWallet(){",
   "    if (!LIVE.token){ render(); return; }",
@@ -375,11 +404,49 @@ const IDX_NEW_FETCH = [
 const IDX_LOADING = '<div class="sec-head" style="margin-top:12px"><h2>Loading wallet…</h2></div>';
 const IDX_ERR_LOADING = "' + (LIVE.err ? '<div class=\"sec-head\" style=\"margin-top:12px\"><h2>Could not load your wallet</h2></div><div class=\"muted\" style=\"font-size:13px\">' + esc(LIVE.err) + '</div><button class=\"btn btn-primary\" style=\"width:100%;margin-top:12px\" data-a=\"live-retry\">Try again</button>' : '<div class=\"sec-head\" style=\"margin-top:12px\"><h2>Loading wallet…</h2></div>') + '";
 function patchIndex(html) {
-  if (html.includes("data-a=\"live-retry\"")) return html;
-  html = html.replace(IDX_OLD_FETCH, IDX_NEW_FETCH);
-  html = html.replace(IDX_LOADING, IDX_ERR_LOADING);
-  html = html.replace('if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }',
-    'if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }\n    if (a === "live-retry"){ LIVE.err = ""; render(); fetchWallet(); return; }');
+  if (!html.includes("data-a=\"live-retry\"")) {
+    html = html.replace(IDX_OLD_FETCH, IDX_NEW_FETCH);
+    html = html.replace(IDX_LOADING, IDX_ERR_LOADING);
+    html = html.replace('if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }',
+      'if (a === "live-refresh"){ fetchWallet(); closeSheet(); return; }\n    if (a === "live-retry"){ LIVE.err = ""; render(); fetchWallet(); return; }');
+  }
+  if (!html.includes("live-copyref")) {
+    html = html.replace(
+      '      var body = a === "live-signup" ? { name: nm, email: em, password: pwd } : { email: em, password: pwd };',
+      '      var rcode = (location.search.match(/[?&]ref=([A-Za-z0-9]+)/) || [])[1] || "";\n      var body = a === "live-signup" ? { name: nm, email: em, password: pwd, ref: rcode } : { email: em, password: pwd };'
+    );
+    html = html.replace(
+      '\'<div style="margin-top:22px"><button class="btn btn-ghost" style="width:100%" data-a="live-signout">Sign out of this wallet</button></div>\' +',
+      '\'<div class="sec-head"><h2>Invite &amp; earn</h2></div>\' +\n' +
+      '      \'<div class="cal"><div class="muted" style="font-size:12px">Get ₦1,000 when a friend joins with your link and deposits ₦1,000 — they get ₦1,000 too.</div>\' +\n' +
+      '        \'<div class="friend" style="margin-top:8px"><span id="refCode">Loading…</span><button class="sm-btn" data-a="live-copyref">Copy link</button></div>\' +\n' +
+      '        \'<div class="friend"><span>Friends joined</span><span id="refCount">0</span></div>\' +\n' +
+      '        \'<div class="friend"><span>Earned</span><span id="refEarned">₦0</span></div></div>\' +\n' +
+      '      \'<div style="margin-top:22px"><button class="btn btn-ghost" style="width:100%" data-a="live-signout">Sign out of this wallet</button></div>\' +'
+    );
+    html = html.replace(
+      '    app.innerHTML = tab === "home" ? liveHomeHtml() : liveMeHtml();',
+      '    app.innerHTML = tab === "home" ? liveHomeHtml() : liveMeHtml();\n    if (tab === "me") loadReferral();'
+    );
+    html = html.replace(
+      '  function liveAuthHtml(){',
+      '  function loadReferral(){\n' +
+      '    api("/api/referral").then(function(r){\n' +
+      '      if (!r.ok) return;\n' +
+      '      window._refLink = r.data.link;\n' +
+      '      var c = document.getElementById("refCode"); if (c) c.textContent = r.data.link;\n' +
+      '      var n = document.getElementById("refCount"); if (n) n.textContent = r.data.invited;\n' +
+      '      var e = document.getElementById("refEarned"); if (e) e.textContent = "₦" + Number(r.data.earned || 0).toLocaleString();\n' +
+      '    }).catch(function(){});\n' +
+      '  }\n\n' +
+      '  function liveAuthHtml(){'
+    );
+    html = html.replace(
+      'if (a === "live-retry"){ LIVE.err = ""; render(); fetchWallet(); return; }',
+      'if (a === "live-retry"){ LIVE.err = ""; render(); fetchWallet(); return; }\n' +
+      '    if (a === "live-copyref"){ var rl = window._refLink || ""; try { navigator.clipboard.writeText(rl); toast("Referral link copied"); } catch(e) { toast(rl || "Open Me again"); } return; }'
+    );
+  }
   return html;
 }
 
@@ -435,10 +502,10 @@ const server = http.createServer(async (req, res) => {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
       const db = await loadDB();
-      const user = createUser(db, b.email, b.name, b.password);
+      const user = createUser(db, b.email, b.name, b.password, b.ref);
       const token = issueToken(db, user);
       await saveDB(db);
-      return send(res, 200, { ok: true, token, email: user.email, name: user.name });
+      return send(res, 200, { ok: true, token, email: user.email, name: user.name, code: user.code });
     }
     if (req.method === "POST" && p === "/api/auth/login") {
       const raw = await readBody(req);
@@ -457,6 +524,22 @@ const server = http.createServer(async (req, res) => {
       const db = await loadDB();
       const user = authUser(db, req);
       return send(res, 200, { balance: user.balance, accounts: user.accounts, transactions: user.transactions, ref: user.ref });
+    }
+
+    /* --- referral: my invite link and stats --- */
+    if (req.method === "GET" && p === "/api/referral") {
+      const db = await loadDB();
+      const user = authUser(db, req);
+      if (!user.code) { user.code = genRefCode(db); await saveDB(db); }
+      const host = String(req.headers["x-forwarded-host"] || req.headers["host"] || "nairanet.onrender.com").split(",")[0].trim();
+      return send(res, 200, {
+        code: user.code,
+        link: "https://" + host + "/?ref=" + user.code,
+        invited: Array.isArray(user.referrals) ? user.referrals.length : 0,
+        earned: Number(user.referralEarned) || 0,
+        referredBy: user.referredBy || null,
+        bonusDone: !!user.referralDone
+      });
     }
 
     /* --- create virtual account (Paystack dedicated account, or Monnify reserved account) --- */
@@ -610,7 +693,9 @@ const server = http.createServer(async (req, res) => {
       if (note.eventType === "SUCCESSFUL_TRANSACTION" && ref && !db.seenRefs.includes(ref)) {
         const user = Object.values(db.users).find(u => u.ref === d.accountReference);
         if (user) {
-          credit(user, Number(d.amountPaid || d.settlementAmount || 0), "Wallet funding (bank transfer)", ref);
+          const amt = Number(d.amountPaid || d.settlementAmount || 0);
+          credit(user, amt, "Wallet funding (bank transfer)", ref);
+          maybeReferralBonus(db, user, amt);
           db.seenRefs.push(ref);
           if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
           await saveDB(db);
@@ -640,7 +725,9 @@ const server = http.createServer(async (req, res) => {
           const users = Object.values(db.users);
           const user = users.find(u => (u.accounts || []).some(a => String(a.accountNumber) === String(acctNo))) || (email && db.users[email]);
           if (user) {
-            credit(user, Math.round(Number(d.amount || 0)) / 100, "Wallet funding (bank transfer)", ref);
+            const amt = Math.round(Number(d.amount || 0)) / 100;
+            credit(user, amt, "Wallet funding (bank transfer)", ref);
+            maybeReferralBonus(db, user, amt);
             db.seenRefs.push(ref);
             if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
             await saveDB(db);
