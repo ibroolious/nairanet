@@ -8,6 +8,7 @@
  * Store: Upstash Redis REST when UPSTASH_REDIS_REST_URL/TOKEN are set, else data.json.
  * Referral: invite link per user; first deposit of ₦1,000+ pays ₦1,000 to both sides.
  * Accounts: email + password, username, 4-digit transaction PIN (needed to pay or withdraw).
+ * Email: Brevo sends a 6-digit sign-up code; unverified accounts cannot sign in.
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -348,6 +349,36 @@ async function vtpassPay({ serviceID, billersCode, variationCode, amount, phone,
   return j; // j.code === "000" means success on VTpass
 }
 
+/* ---------- email (Brevo) ---------- */
+async function sendMail(to, subject, html) {
+  const key = (process.env.BREVO_API_KEY || "").trim();
+  if (!key) return { ok: false, error: "email sender not configured" };
+  try {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": key, "Content-Type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        sender: { name: process.env.BREVO_SENDER_NAME || "NairaNet", email: process.env.BREVO_SENDER_EMAIL || "ibroolious@gmail.com" },
+        to: [{ email: to }],
+        subject,
+        htmlContent: html
+      })
+    });
+    const j = await r.json().catch(() => ({}));
+    return { ok: r.ok, id: j.messageId || null, error: j.message || null };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+function makeCode() {
+  return String(Math.floor(100000 + Math.random() * 900000));
+}
+function codeMail(code) {
+  return "<div style=\"font-family:Arial,sans-serif;font-size:15px;color:#111\"><p>Your NairaNet verification code is:</p>" +
+    "<p style=\"font-size:28px;font-weight:700;letter-spacing:6px\">" + code + "</p>" +
+    "<p>It expires in 15 minutes. If you did not sign up for NairaNet, ignore this email.</p></div>";
+}
+
 /* ---------- helpers ---------- */
 function send(res, status, obj) {
   const s = JSON.stringify(obj);
@@ -389,7 +420,7 @@ function debit(user, amount, label, ref) {
   if (user.transactions.length > 200) user.transactions.length = 200;
 }
 
-/* ---------- index.html serve-time patch: dead-token fix, invite & earn card, username + PIN signup ---------- */
+/* ---------- index.html serve-time patch: dead-token fix, invite & earn card, username + PIN signup, email verify screen ---------- */
 const IDX_OLD_FETCH = [
   "  function fetchWallet(){",
   "    if (!LIVE.token){ render(); return; }",
@@ -478,6 +509,20 @@ function patchIndex(html) {
       'var wpin = window.prompt("Enter your 4-digit transaction PIN"); if (!wpin) return;\n      api("/api/withdraw", { method:"POST", body:{ bankCode: wb, accountNumber: wac, accountName: wnm, amount: wam, pin: wpin } }).then(function(r){'
     );
   }
+  if (!html.includes("live-verify-code")) {
+    html = html.replace(
+      '        if (r.ok){\n          LIVE.token = r.data.token; LIVE.email = r.data.email;',
+      '        if (r.ok && r.data.verify){\n          window._authMode = "code";\n          LIVE.email = r.data.email;\n          toast("Enter the code we emailed you");\n          render();\n          return;\n        }\n        if (r.ok){\n          LIVE.token = r.data.token; LIVE.email = r.data.email;'
+    );
+    html = html.replace(
+      '  function liveAuthHtml(){\n    var up = window._authMode === "up";',
+      '  function liveAuthHtml(){\n    if (window._authMode === "code"){\n      return \'<div class="sec-head" style="margin-top:12px"><h2>Verify your email</h2></div>\' +\n        \'<div class="muted" style="font-size:13px">We sent a 6-digit code to \' + esc(LIVE.email) + \' — enter it below.</div>\' +\n        \'<div class="field"><label>Code</label><input id="authCode" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="6 digits"></div>\' +\n        \'<button class="btn btn-primary" style="width:100%;margin-top:12px" data-a="live-verify-code">Verify &amp; continue</button>\' +\n        \'<button class="btn btn-ghost" style="width:100%;margin-top:10px" data-a="live-resend-code">Resend code</button>\' +\n        \'<div class="foot">NairaNet</div>\';\n    }\n    var up = window._authMode === "up";'
+    );
+    html = html.replace(
+      '    if (a === "live-auth-toggle"){',
+      '    if (a === "live-verify-code"){\n      var vc = val("authCode");\n      if (!/^\\d{6}$/.test(vc)){ toast("Enter the 6-digit code"); return; }\n      api("/api/auth/verify-email", { method:"POST", body:{ email: LIVE.email, code: vc } }).then(function(r){\n        if (r.ok){ LIVE.token = r.data.token; LIVE.email = r.data.email; localStorage.setItem("nn-token", LIVE.token); localStorage.setItem("nn-email", LIVE.email); window._authMode = "in"; toast("Email verified"); fetchWallet(); }\n        else toast(r.data.error || "Wrong code");\n      }).catch(function(){ toast("Server unreachable"); });\n      return;\n    }\n    if (a === "live-resend-code"){\n      api("/api/auth/resend-code", { method:"POST", body:{ email: LIVE.email } }).then(function(r){\n        toast(r.ok ? "Code sent" : (r.data.error || "Could not resend"));\n      }).catch(function(){ toast("Server unreachable"); });\n      return;\n    }\n    if (a === "live-auth-toggle"){'
+    );
+  }
   return html;
 }
 
@@ -524,6 +569,7 @@ const server = http.createServer(async (req, res) => {
         vtpass_env: process.env.VTPASS_ENV || "sandbox",
         paystack_configured: paystackOn(),
         paystack_env: paystackOn() ? (paystackLive() ? "live" : "test") : null,
+        email_configured: !!(process.env.BREVO_API_KEY || "").trim(),
         storage: redisOn() ? "upstash" : "local-file"
       });
     }
@@ -534,9 +580,45 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(raw.toString() || "{}");
       const db = await loadDB();
       const user = createUser(db, b.email, b.name, b.password, b.ref, b.username, b.pin);
+      user.verified = false;
+      user.code6 = makeCode();
+      user.code6Exp = Date.now() + 15 * 60 * 1000;
+      await saveDB(db);
+      const mail = await sendMail(user.email, "Your NairaNet verification code", codeMail(user.code6));
+      if (!mail.ok) {
+        const token = issueToken(db, user);
+        user.verified = true; // never lock a user out because the mail sender failed
+        await saveDB(db);
+        return send(res, 200, { ok: true, verify: false, token, email: user.email, name: user.name, mail_error: mail.error || "email not sent" });
+      }
+      return send(res, 200, { ok: true, verify: true, email: user.email, name: user.name });
+    }
+    if (req.method === "POST" && p === "/api/auth/verify-email") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = await loadDB();
+      const email = String(b.email || "").trim().toLowerCase();
+      const user = db.users[email];
+      if (!user) return send(res, 404, { error: "no account with that email" });
+      if (user.verified !== false) { const t0 = issueToken(db, user); await saveDB(db); return send(res, 200, { ok: true, token: t0, email: user.email, name: user.name }); }
+      if (!user.code6 || String(b.code || "").trim() !== user.code6) return send(res, 400, { error: "wrong code" });
+      if (Date.now() > Number(user.code6Exp || 0)) return send(res, 400, { error: "code expired, tap resend" });
+      user.verified = true; delete user.code6; delete user.code6Exp;
       const token = issueToken(db, user);
       await saveDB(db);
-      return send(res, 200, { ok: true, token, email: user.email, name: user.name, username: user.username, code: user.code });
+      return send(res, 200, { ok: true, token, email: user.email, name: user.name });
+    }
+    if (req.method === "POST" && p === "/api/auth/resend-code") {
+      const raw = await readBody(req);
+      const b = JSON.parse(raw.toString() || "{}");
+      const db = await loadDB();
+      const email = String(b.email || "").trim().toLowerCase();
+      const user = db.users[email];
+      if (!user) return send(res, 404, { error: "no account with that email" });
+      user.code6 = makeCode(); user.code6Exp = Date.now() + 15 * 60 * 1000;
+      await saveDB(db);
+      const mail = await sendMail(user.email, "Your NairaNet verification code", codeMail(user.code6));
+      return send(res, mail.ok ? 200 : 502, { ok: mail.ok, error: mail.ok ? undefined : (mail.error || "email not sent") });
     }
     if (req.method === "POST" && p === "/api/auth/login") {
       const raw = await readBody(req);
@@ -545,6 +627,7 @@ const server = http.createServer(async (req, res) => {
       const email = String(b.email || "").trim().toLowerCase();
       const user = db.users[email];
       if (!checkPassword(user, b.password)) return send(res, 401, { error: "wrong email or password" });
+      if (user && user.verified === false) return send(res, 403, { error: "verify your email first", verify: true, email: user.email });
       const token = issueToken(db, user);
       await saveDB(db);
       return send(res, 200, { ok: true, token, email: user.email, name: user.name });
@@ -826,5 +909,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log("NairaNet live server on http://localhost:" + PORT);
-  console.log("Funding provider:", paystackOn() ? ("Paystack " + (paystackLive() ? "live" : "test")) : ("Monnify " + (process.env.MONNIFY_ENV || "sandbox")), "| VTpass env:", process.env.VTPASS_ENV || "sandbox", "| store:", redisOn() ? "upstash" : "local-file");
+  console.log("Funding provider:", paystackOn() ? ("Paystack " + (paystackLive() ? "live" : "test")) : ("Monnify " + (process.env.MONNIFY_ENV || "sandbox")), "| VTpass env:", process.env.VTPASS_ENV || "sandbox", "| store:", redisOn() ? "upstash" : "local-file", "| email:", (process.env.BREVO_API_KEY || "").trim() ? "brevo" : "off");
 });
