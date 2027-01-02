@@ -9,6 +9,7 @@
  * Referral: invite link per user; first deposit of ₦1,000+ pays ₦1,000 to both sides.
  * Accounts: email + password, username, 4-digit transaction PIN (needed to pay or withdraw).
  * Email: Brevo sends a 6-digit sign-up code; unverified accounts cannot sign in.
+ * Admin: /admin panel (summary, users, adjust, delete-user, delete-user wipe).
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -949,6 +950,19 @@ const server = http.createServer(async (req, res) => {
         if (u.transactions.length > 200) u.transactions.length = 200;
         await saveDB(db);
         return send(res, 200, { ok: true, balance: u.balance });
+      }
+      if (req.method === "POST" && p === "/api/admin/delete-user") {
+        const raw = await readBody(req);
+        const b = JSON.parse(raw.toString() || "{}");
+        const db = await loadDB();
+        const email = String(b.email || "").toLowerCase();
+        const u = db.users[email];
+        if (!u) return send(res, 404, { error: "no such user" });
+        if (Number(u.balance) > 0 && !b.force) return send(res, 400, { error: "user still has ₦" + Number(u.balance).toLocaleString() + " — pass force to wipe anyway" });
+        for (const [t, e] of Object.entries(db.sessions || {})) if (e === email) delete db.sessions[t];
+        delete db.users[email];
+        await saveDB(db);
+        return send(res, 200, { ok: true });
       }
     }
 
