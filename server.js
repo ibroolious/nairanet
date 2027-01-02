@@ -5,6 +5,7 @@
  * Funding accounts + payouts: Paystack (dedicated virtual accounts, transfers, webhook)
  *   or Monnify (reserved accounts, disbursements, webhook) — whichever keys are set;
  *   Paystack wins when PAYSTACK_SECRET_KEY is present.
+ * Store: Upstash Redis REST when UPSTASH_REDIS_REST_URL/TOKEN are set, else data.json.
  * VTpass: airtime, data, cable TV, electricity.
  *
  * Run: node server.js   (put your keys in .env next to this file)
@@ -34,15 +35,40 @@ const MONNIFY_BASE = process.env.MONNIFY_ENV === "live" ? "https://api.monnify.c
 const VTPASS_BASE = process.env.VTPASS_ENV === "live" ? "https://vtpass.com/api" : "https://sandbox.vtpass.com/api";
 const PAYSTACK_BASE = "https://api.paystack.co";
 
-/* ---------- tiny JSON wallet store ---------- */
-function loadDB() {
-  try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
-  catch { return { users: {}, seenRefs: [] }; }
+/* ---------- wallet store: Upstash Redis REST when configured, else a local JSON file ---------- */
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || "").replace(/\/+$/, "");
+const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_REST_TOKEN || "";
+const DB_KEY = "nairanet:db";
+function redisOn() { return !!(UPSTASH_URL && UPSTASH_TOKEN); }
+let dbCache = null;
+
+async function loadDB() {
+  if (!redisOn()) {
+    try { return JSON.parse(fs.readFileSync(DB_FILE, "utf8")); }
+    catch { return { users: {}, seenRefs: [] }; }
+  }
+  if (dbCache) return dbCache;
+  const r = await fetch(UPSTASH_URL + "/get/" + encodeURIComponent(DB_KEY), {
+    headers: { Authorization: "Bearer " + UPSTASH_TOKEN }
+  });
+  const j = await r.json().catch(() => ({}));
+  try { dbCache = j && j.result ? JSON.parse(j.result) : null; } catch (e) { dbCache = null; }
+  if (!dbCache) dbCache = { users: {}, seenRefs: [] };
+  return dbCache;
 }
-function saveDB(db) {
-  const tmp = DB_FILE + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
-  fs.renameSync(tmp, DB_FILE);
+async function saveDB(db) {
+  if (!redisOn()) {
+    const tmp = DB_FILE + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(db, null, 2));
+    fs.renameSync(tmp, DB_FILE);
+    return;
+  }
+  dbCache = db;
+  await fetch(UPSTASH_URL + "/set/" + encodeURIComponent(DB_KEY), {
+    method: "POST",
+    headers: { Authorization: "Bearer " + UPSTASH_TOKEN, "Content-Type": "text/plain" },
+    body: JSON.stringify(db)
+  });
 }
 function hashPassword(password, salt) {
   return crypto.scryptSync(String(password), salt, 64).toString("hex");
@@ -399,7 +425,8 @@ const server = http.createServer(async (req, res) => {
         vtpass_configured: !!(process.env.VTPASS_API_KEY && process.env.VTPASS_SECRET_KEY),
         vtpass_env: process.env.VTPASS_ENV || "sandbox",
         paystack_configured: paystackOn(),
-        paystack_env: paystackOn() ? (paystackLive() ? "live" : "test") : null
+        paystack_env: paystackOn() ? (paystackLive() ? "live" : "test") : null,
+        storage: redisOn() ? "upstash" : "local-file"
       });
     }
 
@@ -407,27 +434,27 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && p === "/api/auth/signup") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
-      const db = loadDB();
+      const db = await loadDB();
       const user = createUser(db, b.email, b.name, b.password);
       const token = issueToken(db, user);
-      saveDB(db);
+      await saveDB(db);
       return send(res, 200, { ok: true, token, email: user.email, name: user.name });
     }
     if (req.method === "POST" && p === "/api/auth/login") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
-      const db = loadDB();
+      const db = await loadDB();
       const email = String(b.email || "").trim().toLowerCase();
       const user = db.users[email];
       if (!checkPassword(user, b.password)) return send(res, 401, { error: "wrong email or password" });
       const token = issueToken(db, user);
-      saveDB(db);
+      await saveDB(db);
       return send(res, 200, { ok: true, token, email: user.email, name: user.name });
     }
 
     /* --- wallet read --- */
     if (req.method === "GET" && p === "/api/wallet") {
-      const db = loadDB();
+      const db = await loadDB();
       const user = authUser(db, req);
       return send(res, 200, { balance: user.balance, accounts: user.accounts, transactions: user.transactions, ref: user.ref });
     }
@@ -436,7 +463,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && p === "/api/virtual-account") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
-      const db = loadDB();
+      const db = await loadDB();
       const user = authUser(db, req);
       if (b.name) user.name = b.name;
       if (!user.accounts.length) {
@@ -445,7 +472,7 @@ const server = http.createServer(async (req, res) => {
           : await createReservedAccount(user, { bvn: b.bvn, nin: b.nin });
         user.accounts = (acct.accounts || []).map(a => ({ bankName: a.bankName, bankCode: a.bankCode, accountNumber: a.accountNumber }));
       }
-      saveDB(db);
+      await saveDB(db);
       return send(res, 200, { accounts: user.accounts });
     }
 
@@ -477,7 +504,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && p === "/api/pay") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
-      const db = loadDB();
+      const db = await loadDB();
       const user = authUser(db, req);
       const amount = naira(b.amount);
 
@@ -505,25 +532,25 @@ const server = http.createServer(async (req, res) => {
       if (!process.env.VTPASS_API_KEY) return send(res, 400, { error: "VTpass not configured: add VTPASS_API_KEY and VTPASS_SECRET_KEY to .env" });
 
       debit(user, amount, "VTpass " + b.kind + " (" + serviceID + ")", "pending");
-      saveDB(db);
+      await saveDB(db);
 
       let j;
       try {
         j = await vtpassPay({ serviceID, billersCode, variationCode, amount, phone, subscriptionType });
       } catch (e) {
         credit(user, amount, "Refund: VTpass request failed", "refund");
-        saveDB(db);
+        await saveDB(db);
         return send(res, 502, { error: "VTpass request failed", detail: String(e.message || e) });
       }
 
       if (j && j.code === "000") {
         user.transactions[0].ref = (j.content && j.content.transactions && j.content.transactions.transactionId) || "ok";
-        saveDB(db);
+        await saveDB(db);
         return send(res, 200, { ok: true, vtpass: j });
       }
       // failed or pending -> refund so the wallet is never wrongly charged
       credit(user, amount, "Refund: VTpass did not complete", "refund");
-      saveDB(db);
+      await saveDB(db);
       return send(res, 402, { ok: false, error: (j && (j.response_description || j.response_description || "VTpass declined")), code: j && j.code, vtpass: j });
     }
 
@@ -531,7 +558,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && p === "/api/withdraw") {
       const raw = await readBody(req);
       const b = JSON.parse(raw.toString() || "{}");
-      const db = loadDB();
+      const db = await loadDB();
       const user = authUser(db, req);
       const amount = naira(b.amount);
       if (!/^\d{10}$/.test(String(b.accountNumber || ""))) return send(res, 400, { error: "account number must be 10 digits" });
@@ -539,7 +566,7 @@ const server = http.createServer(async (req, res) => {
       if (amount > user.balance) return send(res, 400, { error: "insufficient balance" });
 
       debit(user, amount, "Withdrawal to " + (b.accountName || b.accountNumber), "pending");
-      saveDB(db);
+      await saveDB(db);
 
       let j;
       const ps = paystackOn();
@@ -547,18 +574,18 @@ const server = http.createServer(async (req, res) => {
         j = ps ? await paystackWithdraw(user, b) : await withdraw(user, b);
       } catch (e) {
         credit(user, amount, "Refund: withdrawal request failed", "refund");
-        saveDB(db);
+        await saveDB(db);
         return send(res, 502, { error: "withdrawal request failed", detail: String(e.message || e) });
       }
       const paid = ps ? !!(j && j.ok) : !!(j && j.requestSuccessful);
       const ref = ps ? (j && j.reference) : (j && j.responseBody && j.responseBody.reference);
       if (paid) {
         user.transactions[0].ref = ref || "pending";
-        saveDB(db);
+        await saveDB(db);
         return send(res, 200, { ok: true, provider: ps ? "paystack" : "monnify", reference: ref });
       }
       credit(user, amount, "Refund: withdrawal declined", "refund");
-      saveDB(db);
+      await saveDB(db);
       return send(res, 402, { ok: false, error: (j && (j.message || j.responseMessage)) || "the bank declined the transfer" });
     }
 
@@ -579,14 +606,14 @@ const server = http.createServer(async (req, res) => {
       const note = JSON.parse(raw.toString() || "{}");
       const d = note.eventData || {};
       const ref = d.transactionReference || d.paymentReference;
-      const db = loadDB();
+      const db = await loadDB();
       if (note.eventType === "SUCCESSFUL_TRANSACTION" && ref && !db.seenRefs.includes(ref)) {
         const user = Object.values(db.users).find(u => u.ref === d.accountReference);
         if (user) {
           credit(user, Number(d.amountPaid || d.settlementAmount || 0), "Wallet funding (bank transfer)", ref);
           db.seenRefs.push(ref);
           if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
-          saveDB(db);
+          await saveDB(db);
         }
       }
       return send(res, 200, { ok: true });
@@ -605,7 +632,7 @@ const server = http.createServer(async (req, res) => {
       const d = ev.data || {};
       if (ev.event === "charge.success" && d.status === "success") {
         const ref = d.reference || (d.id != null ? "ps_" + d.id : "");
-        const db = loadDB();
+        const db = await loadDB();
         if (!db.seenRefs) db.seenRefs = [];
         if (ref && !db.seenRefs.includes(ref)) {
           const acctNo = (d.authorization && d.authorization.receiver_bank_account_number) || "";
@@ -616,7 +643,7 @@ const server = http.createServer(async (req, res) => {
             credit(user, Math.round(Number(d.amount || 0)) / 100, "Wallet funding (bank transfer)", ref);
             db.seenRefs.push(ref);
             if (db.seenRefs.length > 2000) db.seenRefs.splice(0, db.seenRefs.length - 2000);
-            saveDB(db);
+            await saveDB(db);
           }
         }
       }
@@ -630,7 +657,7 @@ const server = http.createServer(async (req, res) => {
       if (String(req.headers["x-admin-password"] || "") !== expected) return send(res, 401, { error: "wrong admin password" });
 
       if (req.method === "GET" && p === "/api/admin/summary") {
-        const db = loadDB();
+        const db = await loadDB();
         const users = Object.values(db.users);
         return send(res, 200, {
           users: users.length,
@@ -642,12 +669,12 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (req.method === "GET" && p === "/api/admin/users") {
-        const db = loadDB();
+        const db = await loadDB();
         const users = Object.values(db.users).map(u => ({ email: u.email, name: u.name, balance: u.balance, txn_count: u.transactions ? u.transactions.length : 0 }));
         return send(res, 200, { users: users.sort((a, b) => b.balance - a.balance) });
       }
       if (req.method === "GET" && p === "/api/admin/user") {
-        const db = loadDB();
+        const db = await loadDB();
         const email = String(url.searchParams.get("email") || "").toLowerCase();
         const u = db.users[email];
         if (!u) return send(res, 404, { error: "no such user" });
@@ -656,7 +683,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method === "POST" && p === "/api/admin/adjust") {
         const raw = await readBody(req);
         const b = JSON.parse(raw.toString() || "{}");
-        const db = loadDB();
+        const db = await loadDB();
         const email = String(b.email || "").toLowerCase();
         const u = db.users[email];
         if (!u) return send(res, 404, { error: "no such user" });
@@ -666,7 +693,7 @@ const server = http.createServer(async (req, res) => {
         u.balance = Math.round((u.balance + amt) * 100) / 100;
         u.transactions.unshift({ at: new Date().toISOString(), label: "Admin: " + (b.note || "adjustment"), amount: amt, ref: "admin" });
         if (u.transactions.length > 200) u.transactions.length = 200;
-        saveDB(db);
+        await saveDB(db);
         return send(res, 200, { ok: true, balance: u.balance });
       }
     }
@@ -679,5 +706,5 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log("NairaNet live server on http://localhost:" + PORT);
-  console.log("Funding provider:", paystackOn() ? ("Paystack " + (paystackLive() ? "live" : "test")) : ("Monnify " + (process.env.MONNIFY_ENV || "sandbox")), "| VTpass env:", process.env.VTPASS_ENV || "sandbox");
+  console.log("Funding provider:", paystackOn() ? ("Paystack " + (paystackLive() ? "live" : "test")) : ("Monnify " + (process.env.MONNIFY_ENV || "sandbox")), "| VTpass env:", process.env.VTPASS_ENV || "sandbox", "| store:", redisOn() ? "upstash" : "local-file");
 });
