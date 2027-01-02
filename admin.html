@@ -98,6 +98,7 @@
           <div class="field"><label>Amount (₦, negative debits)</label><input id="amt" type="number" placeholder="e.g. 5000 or -2000"></div>
           <div class="field"><label>Note</label><input id="note" placeholder="e.g. top-up on behalf"></div>
           <button class="btn btn-primary sm" id="creditBtn" style="margin-top:10px">Apply adjustment</button>
+          <button class="btn btn-ghost sm" id="wipeBtn" style="margin-top:8px;color:#ff6b6b">Wipe this account</button>
         </div>
         <div>
           <div class="muted" style="font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:10px">Accounts</div>
@@ -220,6 +221,15 @@
       .then(function(r){
         if (r.ok){ toast("Wallet updated"); $("#amt").value = ""; $("#note").value = ""; openUser(current); load(); }
         else toast(r.data.error || "Adjustment failed");
+      });
+  };
+  $("#wipeBtn").onclick = function(){
+    if (!current) return;
+    if (!window.confirm("Wipe " + current + "? This deletes the account and its history for good.")) return;
+    adminApi("/api/admin/delete-user", { method:"POST", body:{ email: current, force: true } })
+      .then(function(r){
+        if (r.ok){ toast("Account wiped"); $("#detail").classList.remove("show"); current = ""; load(); }
+        else toast(r.data.error || "Could not wipe");
       });
   };
   if (pw) showDash(); else showLogin();
